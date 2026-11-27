@@ -855,7 +855,7 @@ impl ThreadMetadataStore {
     }
 
     fn save_internal_with_kind(&mut self, metadata: ThreadMetadata, imported: bool) {
-        let original = self
+        let mut original = self
             .merged_thread_ids
             .contains_key(&metadata.thread_id)
             .then(|| metadata.clone());
@@ -877,8 +877,13 @@ impl ThreadMetadataStore {
         };
         if metadata.session_id.is_none()
             && let Some(existing) = self.threads.get(&metadata.thread_id)
+            && existing.session_id.is_some()
         {
+            if original.is_none() {
+                original = Some(metadata.clone());
+            }
             metadata.session_id = existing.session_id.clone();
+            metadata.archived = existing.archived;
         }
         if let Some(thread) = self.threads.get(&metadata.thread_id) {
             if thread.session_id != metadata.session_id
@@ -950,6 +955,7 @@ impl ThreadMetadataStore {
         old: ThreadId,
         canonical: ThreadMetadata,
         imported: bool,
+        submitted_archived: bool,
     ) {
         let canonical_id = canonical.thread_id;
         if old == canonical_id
@@ -972,11 +978,16 @@ impl ThreadMetadataStore {
         let old_metadata = self.threads.remove(&old);
         let metadata = if old == canonical_id {
             if let Some(mut local) = old_metadata {
+                let archived = local.archived;
                 local.merge_session_state(&canonical);
                 if imported {
                     local.title_override = canonical.title_override.clone();
                     local.interacted_at = canonical.interacted_at;
                     local.archived = canonical.archived;
+                } else if archived == submitted_archived {
+                    local.archived = canonical.archived;
+                } else {
+                    local.archived = archived;
                 }
                 local
             } else {
@@ -1544,10 +1555,16 @@ impl ThreadMetadataStore {
                         match operation {
                             DbOperation::Upsert(metadata) => {
                                 let old = metadata.thread_id;
+                                let submitted_archived = metadata.archived;
                                 if let Some(result) = db.save(metadata).await.log_err() {
                                     this.update(cx, |this, cx| {
                                         if let Some(canonical) = result {
-                                            this.reconcile_merged_thread(old, canonical, false);
+                                            this.reconcile_merged_thread(
+                                                old,
+                                                canonical,
+                                                false,
+                                                submitted_archived,
+                                            );
                                             this.remap_live_views(cx);
                                             cx.notify();
                                         } else {
@@ -1559,10 +1576,16 @@ impl ThreadMetadataStore {
                             }
                             DbOperation::Import(metadata) => {
                                 let old = metadata.thread_id;
+                                let submitted_archived = metadata.archived;
                                 if let Some(result) = db.save_import(metadata).await.log_err() {
                                     this.update(cx, |this, cx| {
                                         if let Some(canonical) = result {
-                                            this.reconcile_merged_thread(old, canonical, true);
+                                            this.reconcile_merged_thread(
+                                                old,
+                                                canonical,
+                                                true,
+                                                submitted_archived,
+                                            );
                                             this.remap_live_views(cx);
                                             cx.notify();
                                         } else {
@@ -1989,7 +2012,9 @@ impl ThreadMetadataDb {
             {
                 if existing.session_id.is_some() {
                     let mut existing = existing;
+                    let archived = existing.archived;
                     existing.merge_session_state(&row);
+                    existing.archived = archived;
                     row = existing;
                 }
             }
@@ -3073,16 +3098,37 @@ mod tests {
         let mut metadata = make_metadata("bound", "title", Utc::now(), PathList::default());
         let id = metadata.thread_id;
         metadata.title_override = Some("Saved title".into());
+        metadata.archived = true;
         db.save(metadata.clone()).await.unwrap();
         metadata.session_id = None;
         metadata.title_override = None;
-        store.update(cx, |store, cx| store.save(metadata, cx));
+        metadata.archived = false;
+        store.update(cx, |store, cx| store.save(metadata.clone(), cx));
         cx.run_until_parked();
+        let persisted = db
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.thread_id == id)
+            .unwrap();
+        assert!(persisted.archived);
         store.read_with(cx, |store, _| {
             let entry = store.entry(id).unwrap();
             assert_eq!(entry.session_id, Some(acp::SessionId::new("bound")));
             assert_eq!(entry.title_override.as_deref(), Some("Saved title"));
+            assert!(entry.archived);
         });
+        store.update(cx, |store, cx| store.save(metadata, cx));
+        cx.run_until_parked();
+        assert!(
+            db.list()
+                .unwrap()
+                .iter()
+                .find(|row| row.thread_id == id)
+                .unwrap()
+                .archived
+        );
+        assert!(store.read_with(cx, |store, _| store.entry(id).unwrap().archived));
     }
 
     #[gpui::test]
