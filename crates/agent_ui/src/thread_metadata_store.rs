@@ -1314,7 +1314,7 @@ impl ThreadMetadataStore {
 
         // Draft session IDs may change on reload, so let's not save them until they're valid
         let session_id = if is_draft {
-            None
+            existing_thread.and_then(|thread| thread.session_id.clone())
         } else {
             Some(thread_ref.session_id().clone())
         };
@@ -1569,7 +1569,7 @@ impl ThreadMetadataDb {
             let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override) \
                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
                        ON CONFLICT(thread_id) DO UPDATE SET \
-                           session_id = excluded.session_id, \
+                           session_id = COALESCE(excluded.session_id, sidebar_threads.session_id), \
                            agent_id = excluded.agent_id, \
                            title = excluded.title, \
                            updated_at = excluded.updated_at, \
@@ -1977,6 +1977,21 @@ mod tests {
         metadata.title_override = None;
         assert_eq!(metadata.title().as_deref(), Some("Agent Generated Title"));
         assert_eq!(metadata.display_title().as_ref(), "Agent Generated Title");
+    }
+
+    #[gpui::test]
+    async fn test_database_does_not_clear_bound_session(_cx: &mut TestAppContext) {
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_DB_KEEP_BOUND_SESSION",
+        )));
+        let mut metadata = make_metadata("session-1", "title", Utc::now(), PathList::default());
+        db.save(metadata.clone()).await.unwrap();
+        metadata.session_id = None;
+        db.save(metadata).await.unwrap();
+        assert_eq!(
+            db.list().unwrap()[0].session_id,
+            Some(acp::SessionId::new("session-1"))
+        );
     }
 
     #[gpui::test]
