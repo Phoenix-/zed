@@ -4267,7 +4267,8 @@ impl AgentPanel {
         conversation_view: Entity<ConversationView>,
         cx: &mut Context<Self>,
     ) {
-        conversation_view.update(cx, |view, _cx| view.is_ephemeral_draft = false);
+        let has_content = self.draft_has_content(&conversation_view, cx);
+        conversation_view.update(cx, |view, _cx| view.is_ephemeral_draft = !has_content);
         self.retained_threads
             .insert(thread_id, conversation_view.clone());
         self.observe_retained_thread(thread_id, conversation_view, cx);
@@ -14874,6 +14875,15 @@ mod tests {
                 window,
                 cx,
             )
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(no_override_id)
+                    .is_none()
+            );
         });
 
         panel.read_with(&cx, |panel, _cx| {
