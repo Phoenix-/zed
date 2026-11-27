@@ -8466,12 +8466,13 @@ pub(crate) mod tests {
 
         // Simulate a previous run that persisted metadata for this session.
         let resume_session_id = acp_v2::SessionId::new("persistent-session");
+        let stored_thread_id = ThreadId::new();
         let stored_title: SharedString = "Persistent chat".into();
         cx.update(|_window, cx| {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 store.save(
                     ThreadMetadata {
-                        thread_id: ThreadId::new(),
+                        thread_id: stored_thread_id,
                         session_id: Some(resume_session_id.clone()),
                         agent_id: ProjectAgentId::new("Flaky"),
                         title: Some(stored_title.clone()),
@@ -8498,7 +8499,7 @@ pub(crate) mod tests {
                     connection_store,
                     Agent::Custom { id: "Flaky".into() },
                     Some(resume_session_id.clone()),
-                    None,
+                    Some(stored_thread_id),
                     None,
                     None,
                     None,
@@ -8555,6 +8556,13 @@ pub(crate) mod tests {
                 .expect("should have an active thread view");
             let thread_session = active_thread.read(cx).thread.read(cx).session_id().clone();
             assert!(!active_thread.read(cx).thread.read(cx).is_draft_thread());
+            assert_eq!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(stored_thread_id)
+                    .and_then(|metadata| metadata.session_id.as_ref()),
+                Some(&resume_session_id)
+            );
             assert_eq!(
                 thread_session, resume_session_id,
                 "the live AcpThread should hold the resumed session id"
