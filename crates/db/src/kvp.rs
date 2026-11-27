@@ -100,6 +100,13 @@ pub struct ScopedKeyValueStore<'a> {
 }
 
 impl ScopedKeyValueStore<'_> {
+    pub fn values(&self) -> anyhow::Result<Vec<String>> {
+        self.store.select_bound::<&str, String>(
+            "SELECT value FROM scoped_kv_store WHERE namespace = (?)",
+        )?(self.namespace)
+        .context("Failed to list scoped_kv_store values")
+    }
+
     pub fn read(&self, key: &str) -> anyhow::Result<Option<String>> {
         self.store.select_row_bound::<(&str, &str), String>(
             "SELECT value FROM scoped_kv_store WHERE namespace = (?) AND key = (?)",
@@ -196,6 +203,8 @@ mod tests {
             .write("key-1".to_string(), "value-b1".to_string())
             .await
             .unwrap();
+        assert_eq!(scope_a.values().unwrap(), vec!["value-a1".to_string()]);
+        assert_eq!(scope_b.values().unwrap(), vec!["value-b1".to_string()]);
         assert_eq!(scope_a.read("key-1").unwrap(), Some("value-a1".to_string()));
         assert_eq!(scope_b.read("key-1").unwrap(), Some("value-b1".to_string()));
 

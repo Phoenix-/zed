@@ -775,7 +775,8 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
         | AcpThreadEvent::ConnectionLost
         | AcpThreadEvent::LoadError(_)
         | AcpThreadEvent::Refusal
-        | AcpThreadEvent::WorkingDirectoriesUpdated => true,
+        | AcpThreadEvent::WorkingDirectoriesUpdated
+        | AcpThreadEvent::PromptUpdated => true,
         // --
         AcpThreadEvent::EntryUpdated(_)
         | AcpThreadEvent::ActivityConfirmedIdle
@@ -790,8 +791,7 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
         | AcpThreadEvent::ConfigOptionsUpdated(_)
         | AcpThreadEvent::SubagentSpawned(_)
         | AcpThreadEvent::SubagentAssociationUpdated
-        | AcpThreadEvent::NoticesUpdated
-        | AcpThreadEvent::PromptUpdated => false,
+        | AcpThreadEvent::NoticesUpdated => false,
     }
 }
 
@@ -810,6 +810,7 @@ pub struct ConversationView {
     project: Entity<Project>,
     thread_store: Option<Entity<ThreadStore>>,
     pub(crate) thread_id: ThreadId,
+    pub(crate) is_ephemeral_draft: bool,
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
     pub(crate) opened_from_session: bool,
     server_state: ServerState,
@@ -858,6 +859,33 @@ impl ConversationView {
 
     pub(crate) fn has_saved_input(&self) -> bool {
         self.recovery.is_some() || !self.saved_submissions.is_empty()
+    }
+
+    pub(crate) fn draft_has_content(&self, cx: &App) -> bool {
+        if self.has_pending_selections() || self.has_saved_input() {
+            return true;
+        }
+        if let Some(view) = self.active_thread() {
+            let view = view.read(cx);
+            let editor = view.message_editor.read(cx);
+            if !editor.text(cx).trim().is_empty()
+                || !editor.draft_content_blocks_snapshot(cx).is_empty()
+            {
+                return true;
+            }
+        }
+        if let Some(thread) = self.root_thread(cx) {
+            let thread = thread.read(cx);
+            if !thread.is_draft_thread()
+                || !thread.entries().is_empty()
+                || thread
+                    .draft_prompt()
+                    .is_some_and(|blocks| !blocks.is_empty())
+            {
+                return true;
+            }
+        }
+        crate::draft_prompt_store::has_saved_prompt(self.thread_id, cx)
     }
 
     pub fn pending_tool_call<'a>(
@@ -1130,6 +1158,7 @@ impl ConversationView {
             project: project.clone(),
             thread_store,
             thread_id,
+            is_ephemeral_draft: resume_session_id.is_none(),
             root_session_id: resume_session_id.clone(),
             opened_from_session: resume_session_id.is_some(),
             server_state: Self::initial_state(
@@ -2459,14 +2488,34 @@ impl ConversationView {
                     .draft_prompt()
                     .map(|p| p.to_vec())
                     .unwrap_or_default();
-                Some(if snapshot.is_empty() {
-                    crate::draft_prompt_store::delete(thread_id, cx)
-                } else {
-                    crate::draft_prompt_store::write(thread_id, &snapshot, cx)
-                })
+                let empty = snapshot.is_empty();
+                Some((
+                    empty,
+                    if empty {
+                        crate::draft_prompt_store::delete(thread_id, cx)
+                    } else {
+                        crate::draft_prompt_store::write(thread_id, &snapshot, cx)
+                    },
+                ))
             });
-            if let Ok(Some(persist)) = persist {
-                persist.await.log_err();
+            if let Ok(Some((empty, persist))) = persist {
+                if persist.await.log_err().is_some() && empty {
+                    this.update(cx, |this, cx| {
+                        if this
+                            .root_thread(cx)
+                            .is_some_and(|thread| thread.read(cx).is_draft_thread())
+                            && !this.draft_has_content(cx)
+                        {
+                            this.is_ephemeral_draft = true;
+                        }
+                        cx.emit(RootThreadUpdated);
+                        if let Some(view) = this.active_thread() {
+                            let editor = view.read(cx).message_editor.clone();
+                            editor.update(cx, |_, cx| cx.notify());
+                        }
+                    })
+                    .ok();
+                }
             }
         }));
     }
