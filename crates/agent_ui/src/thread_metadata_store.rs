@@ -819,7 +819,7 @@ impl ThreadMetadataStore {
     }
 
     fn save_internal_with_kind(&mut self, metadata: ThreadMetadata, imported: bool) {
-        let metadata = if let Some(canonical) = self.merged_thread_ids.get(&metadata.thread_id)
+        let mut metadata = if let Some(canonical) = self.merged_thread_ids.get(&metadata.thread_id)
             && let Some(existing) = self.threads.get(canonical)
         {
             let mut merged = existing.clone();
@@ -828,6 +828,11 @@ impl ThreadMetadataStore {
         } else {
             metadata
         };
+        if metadata.session_id.is_none()
+            && let Some(existing) = self.threads.get(&metadata.thread_id)
+        {
+            metadata.session_id = existing.session_id.clone();
+        }
         if let Some(thread) = self.threads.get(&metadata.thread_id) {
             if thread.session_id != metadata.session_id
                 && let Some(old_session) = thread.session_id.as_ref()
@@ -1674,6 +1679,13 @@ impl Domain for ThreadMetadataDb {
                 canonical_thread_id BLOB NOT NULL
             ) STRICT;
         "#,
+        sql!(
+            CREATE TABLE IF NOT EXISTS sidebar_thread_merge_backups(
+                thread_id BLOB NOT NULL,
+                metadata TEXT NOT NULL,
+                PRIMARY KEY (thread_id, metadata)
+            ) STRICT;
+        ),
     ];
 }
 
@@ -1806,6 +1818,41 @@ impl ThreadMetadataDb {
                 }
                 owner.merge_session_state(&row);
                 if owner.thread_id != row.thread_id {
+                    // Conflicting user fields cannot all fit in the canonical row.
+                    conn.exec_bound::<ThreadId>(
+                        "INSERT OR IGNORE INTO sidebar_thread_merge_backups(thread_id, metadata) \
+                         SELECT thread_id, json_object('session_id', session_id, 'agent_id', agent_id, \
+                         'title', title, 'title_override', title_override, 'updated_at', updated_at, \
+                         'created_at', created_at, 'interacted_at', interacted_at, 'archived', archived, \
+                         'folder_paths', folder_paths, 'folder_paths_order', folder_paths_order, \
+                         'main_worktree_paths', main_worktree_paths, \
+                         'main_worktree_paths_order', main_worktree_paths_order, \
+                         'session_remote_key', session_remote_key) \
+                         FROM sidebar_threads WHERE thread_id = ?1",
+                    )?(row.thread_id)?;
+                    let folder_paths = row.folder_paths().serialize();
+                    let main_paths = row.main_worktree_paths().serialize();
+                    let backup = serde_json::json!({
+                        "session_id": row.session_id.as_ref().map(|id| id.0.as_ref()),
+                        "agent_id": row.agent_id.as_ref(),
+                        "title": row.title.as_deref(),
+                        "title_override": row.title_override.as_deref(),
+                        "updated_at": row.updated_at.to_rfc3339(),
+                        "created_at": row.created_at.map(|time| time.to_rfc3339()),
+                        "interacted_at": row.interacted_at.map(|time| time.to_rfc3339()),
+                        "archived": row.archived,
+                        "folder_paths": folder_paths.paths,
+                        "folder_paths_order": folder_paths.order,
+                        "main_worktree_paths": main_paths.paths,
+                        "main_worktree_paths_order": main_paths.order,
+                        "session_remote_key": row.remote_connection.as_ref().map(|remote|
+                            remote::remote_connection_identity(remote).persistence_key()),
+                    })
+                    .to_string();
+                    conn.exec_bound::<(ThreadId, String)>(
+                        "INSERT OR IGNORE INTO sidebar_thread_merge_backups(thread_id, metadata) \
+                         VALUES (?1, ?2)",
+                    )?((row.thread_id, backup))?;
                     conn.exec_bound::<(ThreadId, ThreadId)>(
                         "INSERT OR IGNORE INTO thread_archived_worktrees \
                          (thread_id, archived_worktree_id) SELECT ?1, archived_worktree_id \
@@ -2316,6 +2363,25 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_cached_binding_survives_null_save(cx: &mut TestAppContext) {
+        init_test(cx);
+        let mut metadata = make_metadata("bound", "title", Utc::now(), PathList::default());
+        let id = metadata.thread_id;
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(metadata.clone(), cx);
+                metadata.session_id = None;
+                store.save(metadata, cx);
+                assert_eq!(
+                    store.entry(id).unwrap().session_id,
+                    Some(acp::SessionId::new("bound"))
+                );
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
     async fn test_session_index_drops_replaced_binding(cx: &mut TestAppContext) {
         init_test(cx);
         let mut metadata = make_metadata("old", "title", Utc::now(), PathList::default());
@@ -2511,13 +2577,17 @@ mod tests {
             conn.exec_bound::<ThreadId>("INSERT INTO thread_archived_worktrees(thread_id, archived_worktree_id) VALUES (?1, 1)")?(first)?;
             conn.exec_bound::<String>("INSERT INTO scoped_kv_store(namespace, key, value) VALUES ('agent_draft_prompts', ?1, 'draft')")?(first.to_key_string())?;
             conn.exec_bound::<(ThreadId, ThreadId)>(
-                "INSERT INTO sidebar_threads(thread_id, session_id, title, updated_at, archived, title_override, folder_paths, folder_paths_order) VALUES (?1, 'same', 'first', '2025-01-01T00:00:00Z', 1, 'User title', '/first', '0'), (?2, 'same', 'second', '2025-01-02T00:00:00Z', 0, NULL, '/second', '0')",
+                "INSERT INTO sidebar_threads(thread_id, session_id, title, updated_at, archived, title_override, folder_paths, folder_paths_order) VALUES (?1, 'same', 'first', '2025-01-01T00:00:00Z', 1, 'User title', '/first', '0'), (?2, 'same', 'second', '2025-01-02T00:00:00Z', 0, 'Owner title', '/second', '0')",
             )?((first, second))
         }).await.unwrap();
         db.ensure_session_identity().await.unwrap();
         let rows = db.list().unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].title_override.as_deref(), Some("User title"));
+        assert_eq!(rows[0].title_override.as_deref(), Some("Owner title"));
+        let backed_up_title = db.select_row_bound::<ThreadId, String>(
+            "SELECT DISTINCT json_extract(metadata, '$.title_override') FROM sidebar_thread_merge_backups WHERE thread_id = ?1",
+        ).unwrap()(first).unwrap();
+        assert_eq!(backed_up_title.as_deref(), Some("User title"));
         assert!(rows[0].archived);
         assert_eq!(rows[0].folder_paths().paths().len(), 2);
         let links = db
@@ -2567,6 +2637,8 @@ mod tests {
         db.save(original.clone()).await.unwrap();
 
         let mut duplicate = make_metadata("session-1", "Second", Utc::now(), PathList::default());
+        duplicate.title_override = Some("Other title".into());
+        let duplicate_id = duplicate.thread_id;
         db.save(duplicate.clone()).await.unwrap();
         duplicate.session_id = None;
         db.save(duplicate).await.unwrap();
@@ -2577,6 +2649,10 @@ mod tests {
         assert_eq!(rows[0].title_override, original.title_override);
         assert_eq!(rows[0].interacted_at, original.interacted_at);
         assert!(rows[0].archived);
+        let other_title = db.select_row_bound::<ThreadId, String>(
+            "SELECT DISTINCT json_extract(metadata, '$.title_override') FROM sidebar_thread_merge_backups WHERE thread_id = ?1 AND json_extract(metadata, '$.title_override') IS NOT NULL",
+        ).unwrap()(duplicate_id).unwrap();
+        assert_eq!(other_title.as_deref(), Some("Other title"));
     }
 
     #[gpui::test]
