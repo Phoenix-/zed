@@ -1873,8 +1873,8 @@ impl AgentPanel {
                 self.insert_retained_thread(draft_id, draft, cx);
             } else if *draft.read(cx).agent_key() != self.selected_agent {
                 let old_draft_id = draft.read(cx).thread_id;
-                ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                    store.delete_metadata(old_draft_id, cx);
+                ThreadMetadataStore::global(cx).update(cx, |store, _| {
+                    store.prune_empty_draft(old_draft_id, Some(draft.downgrade()));
                 });
                 self.draft_thread = None;
                 self._draft_editor_observation = None;
@@ -3085,8 +3085,8 @@ impl AgentPanel {
             // Clean up the old empty draft's metadata so it doesn't
             // linger as a ghost entry in the sidebar.
             let old_draft_id = draft.read(cx).thread_id;
-            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                store.delete_metadata(old_draft_id, cx);
+            ThreadMetadataStore::global(cx).update(cx, |store, _| {
+                store.prune_empty_draft(old_draft_id, Some(draft.downgrade()));
             });
 
             self.draft_thread = None;
@@ -3254,8 +3254,8 @@ impl AgentPanel {
                 if self.draft_has_content(&old_draft, cx) {
                     self.insert_retained_thread(old_id, old_draft, cx);
                 } else {
-                    ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                        store.delete_metadata(old_id, cx);
+                    ThreadMetadataStore::global(cx).update(cx, |store, _| {
+                        store.prune_empty_draft(old_id, Some(old_draft.downgrade()));
                     });
                 }
             }

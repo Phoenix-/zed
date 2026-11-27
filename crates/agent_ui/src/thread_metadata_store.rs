@@ -20,7 +20,7 @@ use db::{
 };
 use fs::Fs;
 use futures::{FutureExt, future::Shared};
-use gpui::{AppContext as _, Entity, Global, Subscription, Task, TaskExt};
+use gpui::{AppContext as _, Entity, Global, Subscription, Task, TaskExt, WeakEntity};
 pub use project::WorktreePaths;
 use project::{AgentId, linked_worktree_short_name};
 use remote::{RemoteConnectionOptions, same_remote_connection_identity};
@@ -519,7 +519,12 @@ pub struct ThreadMetadataStore {
 enum DbOperation {
     Upsert(ThreadMetadata),
     Delete(ThreadId),
-    PruneEmptyDraft(ThreadMetadata, bool),
+    PruneEmptyDraft(
+        ThreadId,
+        Option<ThreadMetadata>,
+        bool,
+        Option<WeakEntity<crate::ConversationView>>,
+    ),
 }
 
 /// Override for the test DB name used by `ThreadMetadataStore::init_global`.
@@ -690,7 +695,12 @@ impl ThreadMetadataStore {
                             .collect::<Vec<_>>();
                         for candidate in obsolete {
                             this.pending_thread_ops_tx
-                                .try_send(DbOperation::PruneEmptyDraft(candidate, true))
+                                .try_send(DbOperation::PruneEmptyDraft(
+                                    candidate.thread_id,
+                                    Some(candidate),
+                                    true,
+                                    None,
+                                ))
                                 .log_err();
                         }
                     }
@@ -1170,12 +1180,28 @@ impl ThreadMetadataStore {
         crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
     }
 
-    pub(crate) fn delete_metadata(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+    fn delete_metadata(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         self.evict_metadata(thread_id);
         self.pending_thread_ops_tx
             .try_send(DbOperation::Delete(thread_id))
             .log_err();
         cx.notify();
+    }
+
+    pub(crate) fn prune_empty_draft(
+        &mut self,
+        thread_id: ThreadId,
+        view: Option<WeakEntity<crate::ConversationView>>,
+    ) {
+        let candidate = self.entry(thread_id).cloned();
+        if candidate.as_ref().is_some_and(|thread| !thread.is_draft()) {
+            return;
+        }
+        self.pending_thread_ops_tx
+            .try_send(DbOperation::PruneEmptyDraft(
+                thread_id, candidate, false, view,
+            ))
+            .log_err();
     }
 
     fn evict_metadata(&mut self, thread_id: ThreadId) {
@@ -1216,6 +1242,7 @@ impl ThreadMetadataStore {
         &mut self,
         candidate: &ThreadMetadata,
         protect_panels: bool,
+        view: Option<&WeakEntity<crate::ConversationView>>,
         cx: &mut Context<Self>,
     ) {
         if self.entry(candidate.thread_id) == Some(candidate)
@@ -1224,6 +1251,10 @@ impl ThreadMetadataStore {
                     .log_err()
                     .is_some_and(|ids| !ids.contains(&candidate.thread_id)))
             && !crate::draft_prompt_store::has_saved_prompt(candidate.thread_id, cx)
+            && !view.and_then(|view| view.upgrade()).is_some_and(|view| {
+                let view = view.read(cx);
+                view.thread_id == candidate.thread_id && view.draft_has_content(cx)
+            })
             && !crate::agent_panel::live_draft_has_content(candidate.thread_id, cx)
         {
             self.evict_metadata(candidate.thread_id);
@@ -1297,17 +1328,29 @@ impl ThreadMetadataStore {
                             DbOperation::Delete(thread_id) => {
                                 db.delete(thread_id).await.log_err();
                             }
-                            DbOperation::PruneEmptyDraft(candidate, protect_panels) => {
+                            DbOperation::PruneEmptyDraft(
+                                thread_id,
+                                candidate,
+                                protect_panels,
+                                view,
+                            ) => {
                                 if db
-                                    .prune_empty_draft(candidate.thread_id, protect_panels)
+                                    .prune_empty_draft(thread_id, protect_panels)
                                     .await
                                     .log_err()
                                     == Some(true)
                                 {
-                                    this.update(cx, |this, cx| {
-                                        this.finish_prune(&candidate, protect_panels, cx);
-                                    })
-                                    .ok();
+                                    if let Some(candidate) = candidate {
+                                        this.update(cx, |this, cx| {
+                                            this.finish_prune(
+                                                &candidate,
+                                                protect_panels,
+                                                view.as_ref(),
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                    }
                                 }
                             }
                         }
@@ -1360,11 +1403,7 @@ impl ThreadMetadataStore {
                 cx,
             )
         {
-            if let Some(candidate) = self.entry(thread_id).cloned() {
-                self.pending_thread_ops_tx
-                    .try_send(DbOperation::PruneEmptyDraft(candidate, false))
-                    .log_err();
-            }
+            self.prune_empty_draft(thread_id, Some(conversation_view.downgrade()));
             return;
         }
         let existing_thread = self.entry(thread_id);
@@ -2072,6 +2111,19 @@ mod tests {
         let mut candidate = make_metadata("real", "Title", Utc::now(), PathList::default());
         candidate.session_id = None;
         db.save(candidate.clone()).await.unwrap();
+        let mut uncached = candidate.clone();
+        uncached.thread_id = ThreadId::new();
+        db.save(uncached.clone()).await.unwrap();
+        store.update(cx, |store, _| {
+            store.prune_empty_draft(uncached.thread_id, None)
+        });
+        cx.run_until_parked();
+        assert!(
+            db.list()
+                .unwrap()
+                .iter()
+                .all(|row| row.thread_id != uncached.thread_id)
+        );
 
         let key = candidate.thread_id.to_key_string();
         db.write({
@@ -2087,6 +2139,15 @@ mod tests {
             !db.prune_empty_draft(candidate.thread_id, false)
                 .await
                 .unwrap()
+        );
+        store.update(cx, |store, _| {
+            store.cache_thread_metadata(candidate.clone());
+            store.prune_empty_draft(candidate.thread_id, None);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |store, _| store.entry(candidate.thread_id).cloned()),
+            Some(candidate.clone())
         );
         db.write({
             let key = key.clone();
@@ -2130,17 +2191,92 @@ mod tests {
                 .unwrap();
             store
                 .pending_thread_ops_tx
-                .try_send(DbOperation::PruneEmptyDraft(candidate.clone(), true))
+                .try_send(DbOperation::PruneEmptyDraft(
+                    candidate.thread_id,
+                    Some(candidate.clone()),
+                    true,
+                    None,
+                ))
                 .unwrap();
         });
         cx.run_until_parked();
         assert_eq!(db.list().unwrap()[0].session_id, promoted.session_id);
+        store.update(cx, |store, _| {
+            store.prune_empty_draft(candidate.thread_id, None)
+        });
+        cx.run_until_parked();
+        assert_eq!(db.list().unwrap()[0].session_id, promoted.session_id);
+        assert_eq!(
+            store.read_with(cx, |store, _| store.entry(candidate.thread_id).cloned()),
+            Some(candidate.clone())
+        );
 
         store.update(cx, |store, cx| {
             store.save(promoted.clone(), cx);
-            store.finish_prune(&candidate, true, cx);
+            store.finish_prune(&candidate, true, None, cx);
             assert_eq!(store.entry(candidate.thread_id), Some(&promoted));
         });
+    }
+
+    #[gpui::test]
+    async fn test_prune_result_keeps_new_live_draft_content(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({ "file.txt": "" }))
+            .await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(&mut vcx, |workspace, window, cx| {
+            let panel = cx.new(|cx| crate::AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        crate::test_support::open_draft_with_connection(
+            &panel,
+            StubAgentConnection::new(),
+            &mut vcx,
+        );
+        let thread_id = crate::test_support::active_thread_id(&panel, &vcx);
+        let conversation = panel.read_with(&vcx, |panel, _| {
+            panel.active_conversation_view().unwrap().downgrade()
+        });
+        let thread_view = panel.read_with(&vcx, |panel, cx| panel.active_thread_view(cx).unwrap());
+        let editor = thread_view.read_with(&vcx, |view, _| view.message_editor.clone());
+        let store = vcx.update(|_, cx| ThreadMetadataStore::global(cx));
+        let db = store.read_with(&vcx, |store, _| store.db.clone());
+        let mut candidate = make_metadata("draft", "", Utc::now(), PathList::default());
+        candidate.thread_id = thread_id;
+        candidate.session_id = None;
+        db.save(candidate.clone()).await.unwrap();
+        assert!(db.prune_empty_draft(thread_id, false).await.unwrap());
+        vcx.update(|window, cx| {
+            store.update(cx, |store, _| {
+                store.cache_thread_metadata(candidate.clone())
+            });
+            editor.update(cx, |editor, cx| editor.set_text("new content", window, cx));
+            store.update(cx, |store, cx| {
+                assert_eq!(store.entry(thread_id), Some(&candidate));
+                store.finish_prune(&candidate, false, Some(&conversation), cx);
+                assert_eq!(store.entry(thread_id), Some(&candidate));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.executor()
+            .advance_clock(crate::conversation_view::DRAFT_PROMPT_PERSIST_DEBOUNCE * 2);
+        vcx.run_until_parked();
+        assert!(store.read_with(&vcx, |store, _| store.entry(thread_id).is_some()));
+        assert!(
+            db.list()
+                .unwrap()
+                .iter()
+                .any(|row| row.thread_id == thread_id)
+        );
+        assert!(vcx.update(|_, cx| crate::draft_prompt_store::read(thread_id, cx).is_some()));
     }
 
     fn setup_panel_with_project(
