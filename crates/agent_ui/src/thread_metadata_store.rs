@@ -1073,6 +1073,7 @@ impl ThreadMetadataStore {
         archive_job: Option<(Task<()>, async_channel::Sender<()>)>,
         cx: &mut Context<Self>,
     ) {
+        let thread_id = self.resolve_thread_id(thread_id);
         self.update_archived(thread_id, true, cx);
 
         if let Some(job) = archive_job {
@@ -1083,6 +1084,7 @@ impl ThreadMetadataStore {
     }
 
     pub fn unarchive(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let thread_id = self.resolve_thread_id(thread_id);
         self.update_archived(thread_id, false, cx);
         // Dropping the Sender triggers cancellation in the background task.
         self.in_flight_archives.remove(&thread_id);
@@ -1090,6 +1092,10 @@ impl ThreadMetadataStore {
 
     pub fn cleanup_completed_archive(&mut self, thread_id: ThreadId) {
         self.in_flight_archives.remove(&thread_id);
+        let canonical = self.resolve_thread_id(thread_id);
+        if canonical != thread_id {
+            self.in_flight_archives.remove(&canonical);
+        }
     }
 
     /// Returns `true` if any unarchived thread other than `thread_id`
@@ -2521,6 +2527,12 @@ mod tests {
             assert_eq!(store.entry(old_id).unwrap().thread_id, canonical_id);
             assert_eq!(store.resolve_thread_id(old_id), canonical_id);
         });
+        store.update(cx, |store, cx| store.archive(old_id, None, cx));
+        cx.run_until_parked();
+        assert!(db.list().unwrap()[0].archived);
+        store.update(cx, |store, cx| store.unarchive(old_id, cx));
+        cx.run_until_parked();
+        assert!(!db.list().unwrap()[0].archived);
         db.delete(canonical_id).await.unwrap();
         store.update(cx, |store, cx| store.save(duplicate.clone(), cx));
         cx.run_until_parked();

@@ -7579,6 +7579,88 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_migrated_unarchived_duplicate_restores_before_session_list(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+        cx.run_until_parked();
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+
+        let store = cx.update(|_, cx| ThreadMetadataStore::global(cx));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let archived_id = ThreadId::new();
+        let active_id = ThreadId::new();
+        db.write(move |conn| {
+            conn.exec("DROP INDEX sidebar_threads_session_identity")?()?;
+            conn.exec_bound::<(ThreadId, ThreadId)>(
+                "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, archived) \
+                 VALUES (?1, 'shared', 'stub', 'archived', '2026-11-20T00:00:00Z', 1), \
+                        (?2, 'shared', 'stub', 'active', '2026-11-19T00:00:00Z', 0)",
+            )?((archived_id, active_id))
+        }).await.unwrap();
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        store.read_with(cx, |store, _| {
+            let merged = store.entry(active_id).expect("merged session is indexed");
+            assert_eq!(merged.thread_id, archived_id);
+            assert!(!merged.archived);
+        });
+
+        let workspace_id = workspace.read_with(cx, |workspace, _| workspace.database_id().unwrap());
+        let kvp = cx.update(|_, cx| KeyValueStore::global(cx));
+        save_serialized_panel(
+            workspace_id,
+            SerializedAgentPanel {
+                selected_agent: Some(Agent::Stub),
+                last_created_entry_kind: AgentPanelEntryKind::Thread,
+                last_active_thread: Some(SerializedActiveThread {
+                    session_id: None,
+                    thread_id: Some(active_id),
+                    agent_type: Agent::Stub,
+                    title: None,
+                    work_dirs: None,
+                }),
+                last_active_terminal_id: None,
+                new_draft_thread_id: None,
+            },
+            kvp,
+        )
+        .await
+        .unwrap();
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let panel = AgentPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
+            Some(archived_id)
+        );
+        panel.read_with(cx, |panel, cx| {
+            let view = panel
+                .active_conversation_view()
+                .expect("restored conversation");
+            assert_eq!(
+                view.read(cx).root_session_id.as_ref(),
+                Some(&acp_v2::SessionId::new("shared"))
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_restore_session_fallback_is_scoped_to_agent_and_host(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
