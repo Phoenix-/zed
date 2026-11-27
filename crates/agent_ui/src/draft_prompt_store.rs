@@ -37,6 +37,17 @@ pub fn read(thread_id: ThreadId, cx: &App) -> Option<Vec<acp_v2::ContentBlock>> 
     serde_json::from_str(&raw).log_err()
 }
 
+pub fn has_saved_prompt(thread_id: ThreadId, cx: &App) -> bool {
+    let kvp = KeyValueStore::global(cx);
+    match kvp.scoped(NAMESPACE).read(&thread_id.to_key_string()) {
+        Ok(value) => value.is_some(),
+        Err(error) => {
+            log::error!("failed to read draft prompt: {error:#}");
+            true
+        }
+    }
+}
+
 pub fn write(
     thread_id: ThreadId,
     prompt: &[acp_v2::ContentBlock],

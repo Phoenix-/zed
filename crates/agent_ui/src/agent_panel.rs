@@ -1832,14 +1832,19 @@ impl AgentPanel {
             return true;
         }
         if let Some(thread_view) = cv.active_thread() {
-            let text = thread_view.read(cx).message_editor.read(cx).text(cx);
+            let thread_view = thread_view.read(cx);
+            let editor = thread_view.message_editor.read(cx);
+            let text = editor.text(cx);
             if !text.trim().is_empty() {
+                return true;
+            }
+            if !editor.draft_content_blocks_snapshot(cx).is_empty() {
                 return true;
             }
         }
         if let Some(acp_thread) = cv.root_thread(cx) {
             let thread = acp_thread.read(cx);
-            if !thread.is_draft_thread() {
+            if !thread.is_draft_thread() || !thread.entries().is_empty() {
                 return true;
             }
             if thread
@@ -1849,7 +1854,7 @@ impl AgentPanel {
                 return true;
             }
         }
-        false
+        crate::draft_prompt_store::has_saved_prompt(cv.thread_id, cx)
     }
 
     /// Reattaches the panel's new-draft slot to the persisted `thread_id`,
@@ -3013,14 +3018,7 @@ impl AgentPanel {
         if let Some(draft) = &self.draft_thread {
             let draft_entity = draft.entity_id();
             let agent_matches = *draft.read(cx).agent_key() == desired_agent;
-            let has_editor_content = draft.read(cx).root_thread_view().is_some_and(|tv| {
-                !tv.read(cx)
-                    .message_editor
-                    .read(cx)
-                    .text(cx)
-                    .trim()
-                    .is_empty()
-            });
+            let has_editor_content = self.draft_has_content(draft, cx);
             // Only retarget the empty draft when the user is actively
             // viewing it — that's the case where switching agents in the
             // toolbar should replace the draft with one bound to the
@@ -3181,17 +3179,7 @@ impl AgentPanel {
             let is_draft = conversation
                 .root_thread(cx)
                 .is_some_and(|thread| thread.read(cx).is_draft_thread());
-            let is_empty = if let Some(thread_view) = conversation.active_thread() {
-                thread_view
-                    .read(cx)
-                    .message_editor
-                    .read(cx)
-                    .text(cx)
-                    .trim()
-                    .is_empty()
-            } else {
-                !self.draft_has_content(&conversation_view, cx)
-            };
+            let is_empty = !self.draft_has_content(&conversation_view, cx);
 
             (thread_id, is_draft, is_empty)
         };
@@ -3217,9 +3205,13 @@ impl AgentPanel {
             let old_id = old_draft.read(cx).thread_id;
             let new_id = conversation_view.read(cx).thread_id;
             if old_id != new_id {
-                ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                    store.delete(old_id, cx);
-                });
+                if self.draft_has_content(&old_draft, cx) {
+                    self.insert_retained_thread(old_id, old_draft, cx);
+                } else {
+                    ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                        store.delete(old_id, cx);
+                    });
+                }
             }
             self._draft_editor_observation = None;
         }
@@ -13078,11 +13070,30 @@ mod tests {
         let initial_thread_id =
             panel.read_with(cx, |panel, cx| panel.active_thread_id(cx).unwrap());
 
+        panel.read_with(cx, |panel, cx| {
+            assert!(!panel.draft_has_content(panel.draft_thread.as_ref().unwrap(), cx));
+        });
+        let prompt = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+            "saved prompt",
+        ))];
+        cx.update(|_, cx| crate::draft_prompt_store::write(initial_thread_id, &prompt, cx))
+            .await
+            .unwrap();
+        panel.read_with(cx, |panel, cx| {
+            assert!(panel.draft_has_content(panel.draft_thread.as_ref().unwrap(), cx));
+        });
+        cx.update(|_, cx| crate::draft_prompt_store::delete(initial_thread_id, cx))
+            .await
+            .unwrap();
+
         // Type some text into the draft editor.
         let thread_view = panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
         let message_editor = thread_view.read_with(cx, |view, _cx| view.message_editor.clone());
         message_editor.update_in(cx, |editor, window, cx| {
             editor.set_text("Don't lose me!", window, cx);
+        });
+        panel.read_with(cx, |panel, cx| {
+            assert!(panel.draft_has_content(panel.draft_thread.as_ref().unwrap(), cx));
         });
 
         // Press cmd-n on a typed draft — the draft is parked into
