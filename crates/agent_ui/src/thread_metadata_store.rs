@@ -343,6 +343,9 @@ pub struct ThreadMetadata {
 
 impl ThreadMetadata {
     fn merge_session_state(&mut self, other: &Self) {
+        if self.session_id.is_none() {
+            self.session_id = other.session_id.clone();
+        }
         if self.title_override.is_none() {
             self.title_override = other.title_override.clone();
         }
@@ -826,6 +829,20 @@ impl ThreadMetadataStore {
             metadata
         };
         if let Some(thread) = self.threads.get(&metadata.thread_id) {
+            if thread.session_id != metadata.session_id
+                && let Some(old_session) = thread.session_id.as_ref()
+                && self.threads_by_session.get(old_session) == Some(&metadata.thread_id)
+            {
+                if let Some(other) = self.threads.values().find(|other| {
+                    other.thread_id != metadata.thread_id
+                        && other.session_id.as_ref() == Some(old_session)
+                }) {
+                    self.threads_by_session
+                        .insert(old_session.clone(), other.thread_id);
+                } else {
+                    self.threads_by_session.remove(old_session);
+                }
+            }
             if thread.folder_paths() != metadata.folder_paths() {
                 if let Some(thread_ids) = self.threads_by_paths.get_mut(thread.folder_paths()) {
                     thread_ids.remove(&metadata.thread_id);
@@ -882,7 +899,13 @@ impl ThreadMetadataStore {
         imported: bool,
     ) {
         let canonical_id = canonical.thread_id;
-        if old == canonical_id && !imported {
+        if old == canonical_id
+            && !imported
+            && !self
+                .threads
+                .get(&old)
+                .is_some_and(|local| local.session_id.is_none() && canonical.session_id.is_some())
+        {
             return;
         }
         if old != canonical_id {
@@ -1734,48 +1757,90 @@ impl ThreadMetadataDb {
         imported: bool,
     ) -> anyhow::Result<ThreadMetadata> {
         conn.with_savepoint("save_thread_metadata", || {
+            Self::save_on_connection_locked(conn, row, imported)
+        })
+    }
+
+    fn save_on_connection_locked(
+        conn: &db::sqlez::connection::Connection,
+        row: ThreadMetadata,
+        imported: bool,
+    ) -> anyhow::Result<ThreadMetadata> {
         conn.exec("UPDATE sidebar_threads SET thread_id = thread_id WHERE 0")?()?;
         let mut row = row;
+        if row.session_id.is_none() {
+            if let Some(existing) = conn.select::<ThreadMetadata>(Self::LIST_QUERY)?()?
+                .into_iter()
+                .find(|existing| existing.thread_id == row.thread_id)
+            {
+                if existing.session_id.is_some() {
+                    let mut existing = existing;
+                    existing.merge_session_state(&row);
+                    row = existing;
+                }
+            }
+        }
         let alias = conn.select_row_bound::<ThreadId, ThreadId>(
             "SELECT canonical_thread_id FROM sidebar_thread_aliases WHERE old_thread_id = ?1",
         )?(row.thread_id)?;
         if row.session_id.is_some() || alias.is_some() {
-            let owner = conn.select::<ThreadMetadata>(Self::LIST_QUERY)?()?
-                .into_iter().find(|existing| {
+            let rows = conn.select::<ThreadMetadata>(Self::LIST_QUERY)?()?;
+            let persisted = rows
+                .iter()
+                .find(|existing| existing.thread_id == row.thread_id);
+            let owner = rows.iter().find(|existing| {
                 (imported || existing.thread_id != row.thread_id)
-                    && (alias == Some(existing.thread_id) || (row.session_id.is_some()
-                    && existing.session_id == row.session_id
-                    && existing.agent_id == row.agent_id
-                    && existing.remote_connection.as_ref()
-                        .map(|remote| remote::remote_connection_identity(remote).persistence_key())
-                        == row.remote_connection.as_ref()
-                            .map(|remote| remote::remote_connection_identity(remote).persistence_key())))
+                    && (alias == Some(existing.thread_id)
+                        || (row.session_id.is_some()
+                            && existing.session_id == row.session_id
+                            && existing.agent_id == row.agent_id
+                            && existing.remote_connection.as_ref().map(|remote| {
+                                remote::remote_connection_identity(remote).persistence_key()
+                            }) == row.remote_connection.as_ref().map(|remote| {
+                                remote::remote_connection_identity(remote).persistence_key()
+                            })))
             });
-            if let Some(mut owner) = owner {
+            if let Some(mut owner) = owner.cloned() {
+                if let Some(persisted) = persisted {
+                    owner.merge_session_state(persisted);
+                }
                 owner.merge_session_state(&row);
                 if owner.thread_id != row.thread_id {
-                conn.exec_bound::<(ThreadId, ThreadId)>(
-                    "INSERT OR IGNORE INTO thread_archived_worktrees(thread_id, archived_worktree_id) \
-                     SELECT ?1, archived_worktree_id FROM thread_archived_worktrees WHERE thread_id = ?2",
-                )?((owner.thread_id, row.thread_id))?;
-                conn.exec_bound::<(ThreadId, ThreadId)>(
-                    "UPDATE sidebar_thread_aliases SET canonical_thread_id = ?1 WHERE canonical_thread_id = ?2",
-                )?((owner.thread_id, row.thread_id))?;
-                conn.exec_bound::<(ThreadId, ThreadId)>(
-                    "INSERT OR REPLACE INTO sidebar_thread_aliases(old_thread_id, canonical_thread_id) VALUES (?1, ?2)",
-                )?((row.thread_id, owner.thread_id))?;
-                let has_kvp = conn.select_row::<i64>(
-                    "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'scoped_kv_store'",
-                )?()?.unwrap_or(0) != 0;
-                if has_kvp {
-                    conn.exec_bound::<(String, String)>(
-                        "INSERT OR IGNORE INTO scoped_kv_store(namespace, key, value) \
+                    conn.exec_bound::<(ThreadId, ThreadId)>(
+                        "INSERT OR IGNORE INTO thread_archived_worktrees \
+                         (thread_id, archived_worktree_id) SELECT ?1, archived_worktree_id \
+                         FROM thread_archived_worktrees WHERE thread_id = ?2",
+                    )?((owner.thread_id, row.thread_id))?;
+                    conn.exec_bound::<(ThreadId, ThreadId)>(
+                        "UPDATE sidebar_thread_aliases SET canonical_thread_id = ?1 \
+                         WHERE canonical_thread_id = ?2",
+                    )?((owner.thread_id, row.thread_id))?;
+                    conn.exec_bound::<(ThreadId, ThreadId)>(
+                        "INSERT OR REPLACE INTO sidebar_thread_aliases \
+                         (old_thread_id, canonical_thread_id) VALUES (?1, ?2)",
+                    )?((row.thread_id, owner.thread_id))?;
+                    let has_kvp = conn.select_row::<i64>(
+                        "SELECT COUNT(*) FROM sqlite_schema \
+                         WHERE type = 'table' AND name = 'scoped_kv_store'",
+                    )?()?
+                    .unwrap_or(0)
+                        != 0;
+                    if has_kvp {
+                        conn.exec_bound::<(String, String)>(
+                            "INSERT OR IGNORE INTO scoped_kv_store(namespace, key, value) \
                          SELECT namespace, ?1, value FROM scoped_kv_store \
                          WHERE namespace = 'agent_draft_prompts' AND key = ?2",
-                    )?((owner.thread_id.to_key_string(), row.thread_id.to_key_string()))?;
-                }
-                conn.exec_bound::<ThreadId>("DELETE FROM thread_archived_worktrees WHERE thread_id = ?1")?(row.thread_id)?;
-                conn.exec_bound::<ThreadId>("DELETE FROM sidebar_threads WHERE thread_id = ?1")?(row.thread_id)?;
+                        )?((
+                            owner.thread_id.to_key_string(),
+                            row.thread_id.to_key_string(),
+                        ))?;
+                    }
+                    conn.exec_bound::<ThreadId>(
+                        "DELETE FROM thread_archived_worktrees WHERE thread_id = ?1",
+                    )?(row.thread_id)?;
+                    conn.exec_bound::<ThreadId>(
+                        "DELETE FROM sidebar_threads WHERE thread_id = ?1",
+                    )?(row.thread_id)?;
                 }
                 row = owner;
             }
@@ -1813,12 +1878,16 @@ impl ThreadMetadataDb {
             .map(serde_json::to_string)
             .transpose()
             .context("serialize thread metadata remote connection")?;
-        let session_remote_key = row.remote_connection.as_ref().map(|remote| remote::remote_connection_identity(remote).persistence_key()).unwrap_or_default();
+        let session_remote_key = row
+            .remote_connection
+            .as_ref()
+            .map(|remote| remote::remote_connection_identity(remote).persistence_key())
+            .unwrap_or_default();
         let title_override = row.title_override.as_ref().map(|t| t.to_string());
         let thread_id = row.thread_id;
         let archived = row.archived;
 
-            let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, session_remote_key) \
+        let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, session_remote_key) \
                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
                        ON CONFLICT(thread_id) DO UPDATE SET \
                            session_id = COALESCE(excluded.session_id, sidebar_threads.session_id), \
@@ -1835,25 +1904,24 @@ impl ThreadMetadataDb {
                            remote_connection = excluded.remote_connection, \
                            title_override = excluded.title_override, \
                            session_remote_key = excluded.session_remote_key";
-            let mut stmt = Statement::prepare(conn, sql)?;
-            let mut i = stmt.bind(&thread_id, 1)?;
-            i = stmt.bind(&session_id, i)?;
-            i = stmt.bind(&agent_id, i)?;
-            i = stmt.bind(&title, i)?;
-            i = stmt.bind(&updated_at, i)?;
-            i = stmt.bind(&created_at, i)?;
-            i = stmt.bind(&interacted_at, i)?;
-            i = stmt.bind(&folder_paths, i)?;
-            i = stmt.bind(&folder_paths_order, i)?;
-            i = stmt.bind(&archived, i)?;
-            i = stmt.bind(&main_worktree_paths, i)?;
-            i = stmt.bind(&main_worktree_paths_order, i)?;
-            i = stmt.bind(&remote_connection, i)?;
-            i = stmt.bind(&title_override, i)?;
-            stmt.bind(&session_remote_key, i)?;
-            stmt.exec()?;
-            Ok(row)
-        })
+        let mut stmt = Statement::prepare(conn, sql)?;
+        let mut i = stmt.bind(&thread_id, 1)?;
+        i = stmt.bind(&session_id, i)?;
+        i = stmt.bind(&agent_id, i)?;
+        i = stmt.bind(&title, i)?;
+        i = stmt.bind(&updated_at, i)?;
+        i = stmt.bind(&created_at, i)?;
+        i = stmt.bind(&interacted_at, i)?;
+        i = stmt.bind(&folder_paths, i)?;
+        i = stmt.bind(&folder_paths_order, i)?;
+        i = stmt.bind(&archived, i)?;
+        i = stmt.bind(&main_worktree_paths, i)?;
+        i = stmt.bind(&main_worktree_paths_order, i)?;
+        i = stmt.bind(&remote_connection, i)?;
+        i = stmt.bind(&title_override, i)?;
+        stmt.bind(&session_remote_key, i)?;
+        stmt.exec()?;
+        Ok(row)
     }
 
     /// Delete metadata for a single thread.
@@ -2248,6 +2316,53 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_session_index_drops_replaced_binding(cx: &mut TestAppContext) {
+        init_test(cx);
+        let mut metadata = make_metadata("old", "title", Utc::now(), PathList::default());
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(metadata.clone(), cx);
+                metadata.session_id = Some(acp::SessionId::new("new"));
+                store.save(metadata, cx);
+                assert!(
+                    store
+                        .entry_by_session(&acp::SessionId::new("old"))
+                        .is_none()
+                );
+                assert!(
+                    store
+                        .entry_by_session(&acp::SessionId::new("new"))
+                        .is_some()
+                );
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_stale_draft_save_keeps_existing_binding_in_cache(cx: &mut TestAppContext) {
+        init_test(cx);
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_DB_STALE_DRAFT",
+        )));
+        let store = cx.update(|cx| cx.new(|cx| ThreadMetadataStore::new(db.clone(), cx)));
+        cx.run_until_parked();
+        let mut metadata = make_metadata("bound", "title", Utc::now(), PathList::default());
+        let id = metadata.thread_id;
+        metadata.title_override = Some("Saved title".into());
+        db.save(metadata.clone()).await.unwrap();
+        metadata.session_id = None;
+        metadata.title_override = None;
+        store.update(cx, |store, cx| store.save(metadata, cx));
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            let entry = store.entry(id).unwrap();
+            assert_eq!(entry.session_id, Some(acp::SessionId::new("bound")));
+            assert_eq!(entry.title_override.as_deref(), Some("Saved title"));
+        });
+    }
+
+    #[gpui::test]
     async fn test_refresh_missing_discovers_other_store_session(cx: &mut TestAppContext) {
         init_test(cx);
         let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
@@ -2333,6 +2448,28 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_session_identity_normalizes_remote_options(_cx: &mut TestAppContext) {
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_DB_NORMALIZED_REMOTE",
+        )));
+        let mut first = make_metadata("same", "first", Utc::now(), PathList::default());
+        first.remote_connection =
+            Some(RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+                host: "example.com".into(),
+                nickname: Some("first".into()),
+                ..Default::default()
+            }));
+        let mut second = first.clone();
+        second.thread_id = ThreadId::new();
+        if let Some(RemoteConnectionOptions::Ssh(options)) = &mut second.remote_connection {
+            options.nickname = Some("second".into());
+        }
+        db.save(first).await.unwrap();
+        db.save(second).await.unwrap();
+        assert_eq!(db.list().unwrap().len(), 1);
+    }
+
+    #[gpui::test]
     async fn test_session_identity_distinguishes_agents_and_remote_hosts(_cx: &mut TestAppContext) {
         let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
             "THREAD_METADATA_DB_DISTINCT_SESSION_SOURCES",
@@ -2394,6 +2531,27 @@ mod tests {
         assert_eq!(prompt.as_deref(), Some("draft"));
         let index_exists = db.select_row::<i64>("SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = 'sidebar_threads_session_identity'").unwrap()().unwrap();
         assert_eq!(index_exists, Some(1));
+    }
+
+    #[gpui::test]
+    async fn test_duplicate_merge_preserves_persisted_state_missing_from_stale_cache(
+        _cx: &mut TestAppContext,
+    ) {
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_DB_STALE_MERGE_STATE",
+        )));
+        let owner = make_metadata("session", "owner", Utc::now(), PathList::default());
+        db.save(owner).await.unwrap();
+        let mut stale = make_metadata("session", "draft", Utc::now(), PathList::default());
+        let mut persisted = stale.clone();
+        persisted.session_id = None;
+        persisted.title_override = Some("Saved title".into());
+        db.save(persisted).await.unwrap();
+        stale.title_override = None;
+        db.save(stale).await.unwrap();
+        let rows = db.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title_override.as_deref(), Some("Saved title"));
     }
 
     #[gpui::test]
