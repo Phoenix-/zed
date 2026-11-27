@@ -1643,6 +1643,7 @@ impl ThreadMetadataStore {
             thread.update(cx, |thread, _| thread.mark_session_bound());
         }
 
+        let view = conversation_view.read(cx);
         let thread_ref = thread.read(cx);
         // Collab-hosted threads don't own their metadata locally.
         if thread_ref.project().read(cx).is_via_collab() {
@@ -1652,8 +1653,8 @@ impl ThreadMetadataStore {
         if is_draft
             && view.is_ephemeral_draft
             && !view.draft_has_content(cx)
-            && !crate::draft_prompt_store::draft_has_user_content(
-                thread_id,
+            && !crate::draft_prompt_store::resolved_draft_has_user_content(
+                self.resolve_thread_id(thread_id),
                 &crate::thread_worktree_archive::all_open_workspaces(cx),
                 cx,
             )
@@ -2220,7 +2221,8 @@ impl ThreadMetadataDb {
     ) -> anyhow::Result<bool> {
         self.write(move |conn| {
             conn.with_savepoint("prune_empty_draft", || {
-                if protect_panels {
+                let canonical_id = Self::alias_on_connection(conn, thread_id)?.unwrap_or(thread_id);
+                if protect_panels || canonical_id != thread_id {
                 let mut panels = conn.select::<String>(
                     "SELECT value FROM scoped_kv_store WHERE namespace = 'agent_panel'",
                 )?()?;
@@ -2229,7 +2231,8 @@ impl ThreadMetadataDb {
                 )?()? {
                     panels.push(legacy);
                 }
-                if crate::agent_panel::serialized_panel_draft_ids(panels)?.contains(&thread_id) {
+                let protected = crate::agent_panel::serialized_panel_draft_ids(panels)?;
+                if protected.contains(&thread_id) || protected.contains(&canonical_id) {
                     return Ok(false);
                 }
                 }
@@ -2237,11 +2240,19 @@ impl ThreadMetadataDb {
                 // If pruned, it will recreate metadata when it saves real content.
                 let mut stmt = Statement::prepare(conn,
                     "DELETE FROM sidebar_threads WHERE thread_id = ?1 AND session_id IS NULL \
-                     AND NOT EXISTS (SELECT 1 FROM scoped_kv_store WHERE namespace = 'agent_draft_prompts' AND key = ?2) \
+                     AND NOT EXISTS (SELECT 1 FROM scoped_kv_store WHERE namespace = 'agent_draft_prompts' AND key IN (?2, ?3)) \
                      RETURNING thread_id")?;
-                stmt.bind(&thread_id, 1)?;
+                stmt.bind(&canonical_id, 1)?;
                 stmt.bind(&thread_id.to_key_string(), 2)?;
-                Ok(stmt.maybe_row::<ThreadId>()?.is_some())
+                stmt.bind(&canonical_id.to_key_string(), 3)?;
+                let deleted = stmt.maybe_row::<ThreadId>()?.is_some();
+                if deleted {
+                    conn.exec_bound::<(ThreadId, ThreadId)>(
+                        "INSERT OR IGNORE INTO sidebar_thread_tombstones(thread_id) \
+                         SELECT ?1 WHERE EXISTS (SELECT 1 FROM sidebar_thread_aliases WHERE canonical_thread_id = ?2)",
+                    )?((canonical_id, canonical_id))?;
+                }
+                Ok(deleted)
             })
         }).await
     }
@@ -2609,6 +2620,43 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_prune_alias_checks_canonical_protection(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let mut candidate = make_metadata("draft", "Draft", Utc::now(), PathList::default());
+        candidate.session_id = None;
+        let canonical = candidate.thread_id;
+        let old = ThreadId::new();
+        db.save(candidate).await.unwrap();
+        db.write(move |conn| {
+            conn.exec_bound::<(ThreadId, ThreadId)>(
+                "INSERT INTO sidebar_thread_aliases(old_thread_id, canonical_thread_id) VALUES (?1, ?2)",
+            )?((old, canonical))
+        }).await.unwrap();
+        let panel = serde_json::json!({"selected_agent": null, "new_draft_thread_id": canonical})
+            .to_string();
+        db.write(move |conn| conn.exec_bound::<&str>("INSERT INTO scoped_kv_store(namespace, key, value) VALUES ('agent_panel', 'alias-test', ?1)")?(&panel)).await.unwrap();
+        assert!(!db.prune_empty_draft(old, true).await.unwrap());
+        assert!(!db.prune_empty_draft(old, false).await.unwrap());
+        db.write(|conn| {
+            conn.exec("DELETE FROM scoped_kv_store WHERE namespace = 'agent_panel'")?()
+        })
+        .await
+        .unwrap();
+        let key = canonical.to_key_string();
+        db.write(move |conn| conn.exec_bound::<&str>("INSERT INTO scoped_kv_store(namespace, key, value) VALUES ('agent_draft_prompts', ?1, 'prompt')")?(&key)).await.unwrap();
+        assert!(!db.prune_empty_draft(old, false).await.unwrap());
+        db.write(|conn| {
+            conn.exec("DELETE FROM scoped_kv_store WHERE namespace = 'agent_draft_prompts'")?()
+        })
+        .await
+        .unwrap();
+        assert!(db.prune_empty_draft(old, true).await.unwrap());
+        assert!(db.list().unwrap().is_empty());
+    }
+
+    #[gpui::test]
     async fn test_prune_rechecks_database_and_preserves_queue_order(cx: &mut TestAppContext) {
         init_test(cx);
         let store = cx.update(|cx| ThreadMetadataStore::global(cx));
@@ -2713,7 +2761,7 @@ mod tests {
         assert_eq!(db.list().unwrap()[0].session_id, promoted.session_id);
         assert_eq!(
             store.read_with(cx, |store, _| store.entry(candidate.thread_id).cloned()),
-            Some(candidate.clone())
+            Some(promoted.clone())
         );
 
         store.update(cx, |store, cx| {

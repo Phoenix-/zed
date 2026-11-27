@@ -73,14 +73,37 @@ pub fn draft_has_user_content<'a>(
     workspaces: impl IntoIterator<Item = &'a Entity<Workspace>>,
     cx: &App,
 ) -> bool {
+    draft_has_user_content_impl(thread_id, workspaces, cx, false)
+}
+
+pub(crate) fn resolved_draft_has_user_content<'a>(
+    thread_id: ThreadId,
+    workspaces: impl IntoIterator<Item = &'a Entity<Workspace>>,
+    cx: &App,
+) -> bool {
+    draft_has_user_content_impl(thread_id, workspaces, cx, true)
+}
+
+fn draft_has_user_content_impl<'a>(
+    thread_id: ThreadId,
+    workspaces: impl IntoIterator<Item = &'a Entity<Workspace>>,
+    cx: &App,
+    resolved: bool,
+) -> bool {
     let mut found_live_copy = false;
     for blocks in workspaces
         .into_iter()
         .filter_map(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
         .filter_map(|panel| {
-            panel
-                .read(cx)
-                .draft_prompt_blocks_if_in_memory(thread_id, cx)
+            if resolved {
+                panel
+                    .read(cx)
+                    .draft_prompt_blocks_for_resolved_id(thread_id, cx)
+            } else {
+                panel
+                    .read(cx)
+                    .draft_prompt_blocks_if_in_memory(thread_id, cx)
+            }
         })
     {
         found_live_copy = true;

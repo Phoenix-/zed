@@ -3602,6 +3602,14 @@ impl AgentPanel {
         let id = ThreadMetadataStore::try_global(cx)
             .map(|store| store.read(cx).resolve_thread_id(id))
             .unwrap_or(id);
+        self.draft_prompt_blocks_for_resolved_id(id, cx)
+    }
+
+    pub(crate) fn draft_prompt_blocks_for_resolved_id(
+        &self,
+        id: ThreadId,
+        cx: &App,
+    ) -> Option<Vec<acp_v2::ContentBlock>> {
         let cv = self
             .retained_threads
             .values()
