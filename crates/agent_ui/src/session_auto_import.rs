@@ -820,6 +820,13 @@ impl SessionAutoImport {
         }
         let open_thread_ids = self.open_thread_ids(cx);
         let store = ThreadMetadataStore::global(cx);
+        if store
+            .update(cx, |store, cx| store.refresh_missing_from_db(cx))
+            .log_err()
+            .is_none()
+        {
+            return;
+        }
         // The listing is authoritative for the parents of the sessions it contains.
         let parent_links = listing
             .sessions
@@ -898,8 +905,12 @@ impl SessionAutoImport {
             for (thread_id, from_agent) in plan.times_from_agent {
                 store.set_time_from_agent(thread_id, from_agent);
             }
-            if !plan.save.is_empty() {
-                store.save_all(plan.save, cx);
+            for metadata in plan.save {
+                if store.entry(metadata.thread_id).is_some() {
+                    store.save(metadata, cx);
+                } else {
+                    store.save_import(metadata, cx);
+                }
             }
         });
         for (thread_id, archived) in plan.archive {
@@ -1339,7 +1350,12 @@ fn plan_sync(
                 archived: reported_archived,
             },
         ));
-        let thread_id = ThreadId::new();
+        let source = SessionSource::new(agent_id.clone(), remote_connection);
+        let thread_id = ThreadId::for_import(
+            agent_id.as_ref(),
+            source.remote.as_deref(),
+            session.session_id.0.as_ref(),
+        );
         plan.times_from_agent
             .push((thread_id, session.updated_at.is_some()));
         plan.save.push(ThreadMetadata {
@@ -2989,6 +3005,30 @@ mod tests {
         assert!(auto_import.read_with(cx, |auto_import, _| {
             auto_import.is_watching(&SessionSource::local(AgentId::new("gorynych")))
         }));
+    }
+
+    #[test]
+    fn test_new_session_import_id_is_deterministic() {
+        let plan = |agent: &str| {
+            plan_sync(
+                &AgentId::new(agent),
+                None,
+                SessionListing {
+                    sessions: vec![session("same", "Title", "/project", 1)],
+                    complete: true,
+                    archive: false,
+                },
+                &HashMap::default(),
+                &HashMap::default(),
+                &HashSet::default(),
+                &HashSet::default(),
+                timestamp(3),
+            )
+            .save[0]
+                .thread_id
+        };
+        assert_eq!(plan("agent"), plan("agent"));
+        assert_ne!(plan("agent"), plan("another-agent"));
     }
 
     #[test]
