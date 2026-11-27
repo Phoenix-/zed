@@ -3626,6 +3626,7 @@ pub struct AcpThread {
     /// Whether the user may write in this session, as its agent reports it.
     interactivity: interactivity::SessionInteractivity,
     entries: Vec<AgentThreadEntry>,
+    session_was_bound: bool,
     // Notices stay with the live session, but never enter conversation history or exports.
     notices: Vec<(usize, acp_v2::Notice)>,
     next_notice_id: usize,
@@ -3990,6 +3991,7 @@ impl AcpThread {
             action_log,
             shared_buffers: Default::default(),
             entries: Default::default(),
+            session_was_bound: false,
             notices: Vec::new(),
             next_notice_id: 0,
             elicitations: ElicitationStore::default(),
@@ -4107,7 +4109,11 @@ impl AcpThread {
     }
 
     pub fn is_draft_thread(&self) -> bool {
-        self.entries().is_empty()
+        !self.session_was_bound && self.entries().is_empty()
+    }
+
+    pub fn mark_session_bound(&mut self) {
+        self.session_was_bound = true;
     }
 
     pub fn draft_prompt(&self) -> Option<&[acp_v2::ContentBlock]> {

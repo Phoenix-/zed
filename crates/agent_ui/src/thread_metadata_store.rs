@@ -1304,6 +1304,12 @@ impl ThreadMetadataStore {
             return;
         };
 
+        if !thread.read(cx).is_draft_thread()
+            || self.entry(thread_id).is_some_and(|entry| !entry.is_draft())
+        {
+            thread.update(cx, |thread, _| thread.mark_session_bound());
+        }
+
         let thread_ref = thread.read(cx);
         // Collab-hosted threads don't own their metadata locally.
         if thread_ref.project().read(cx).is_via_collab() {

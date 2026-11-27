@@ -811,6 +811,7 @@ pub struct ConversationView {
     thread_store: Option<Entity<ThreadStore>>,
     pub(crate) thread_id: ThreadId,
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
+    pub(crate) opened_from_session: bool,
     server_state: ServerState,
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
@@ -1130,6 +1131,7 @@ impl ConversationView {
             thread_store,
             thread_id,
             root_session_id: resume_session_id.clone(),
+            opened_from_session: resume_session_id.is_some(),
             server_state: Self::initial_state(
                 agent.clone(),
                 connection_store,
@@ -1488,6 +1490,9 @@ impl ConversationView {
             this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(thread) => {
+                        if this.opened_from_session {
+                            thread.update(cx, |thread, _| thread.mark_session_bound());
+                        }
                         if let Some((_, attributes)) = pending_attributes.clone()
                             && let Some(store) =
                                 crate::session_groups::SessionGroups::try_global(cx)
@@ -7650,6 +7655,12 @@ pub(crate) mod tests {
             let state = view.active_thread().unwrap();
             assert!(state.read(cx).resumed_without_history);
             assert_eq!(state.read(cx).list_state.item_count(), 0);
+            assert!(!state.read(cx).thread.read(cx).is_draft_thread());
+            let metadata = ThreadMetadataStore::global(cx);
+            assert_eq!(
+                metadata.read(cx).entry(view.thread_id).unwrap().session_id,
+                Some(acp_v2::SessionId::new("resume-session"))
+            );
         });
     }
 
@@ -8543,6 +8554,7 @@ pub(crate) mod tests {
                 .active_thread()
                 .expect("should have an active thread view");
             let thread_session = active_thread.read(cx).thread.read(cx).session_id().clone();
+            assert!(!active_thread.read(cx).thread.read(cx).is_draft_thread());
             assert_eq!(
                 thread_session, resume_session_id,
                 "the live AcpThread should hold the resumed session id"
