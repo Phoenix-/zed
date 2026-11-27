@@ -2487,6 +2487,13 @@ impl ConversationView {
             if let Ok(Some((empty, persist))) = persist {
                 if persist.await.log_err().is_some() && empty {
                     this.update(cx, |this, cx| {
+                        if this
+                            .root_thread(cx)
+                            .is_some_and(|thread| thread.read(cx).is_draft_thread())
+                            && !this.draft_has_content(cx)
+                        {
+                            this.is_ephemeral_draft = true;
+                        }
                         cx.emit(RootThreadUpdated);
                         if let Some(view) = this.active_thread() {
                             let editor = view.read(cx).message_editor.clone();

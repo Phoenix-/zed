@@ -365,12 +365,7 @@ pub(crate) fn protected_draft_ids(cx: &App) -> Result<HashSet<ThreadId>> {
     if let Some(legacy) = kvp.read_kvp(AGENT_PANEL_KEY)? {
         values.push(legacy);
     }
-    let mut ids = HashSet::default();
-    for value in values {
-        let panel: SerializedAgentPanel = serde_json::from_str(&value)?;
-        ids.extend(panel.new_draft_thread_id);
-        ids.extend(panel.last_active_thread.and_then(|thread| thread.thread_id));
-    }
+    let mut ids = serialized_panel_draft_ids(values)?;
     for workspace in crate::thread_worktree_archive::all_open_workspaces(cx) {
         if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
             let panel = panel.read(cx);
@@ -385,6 +380,40 @@ pub(crate) fn protected_draft_ids(cx: &App) -> Result<HashSet<ThreadId>> {
         }
     }
     Ok(ids)
+}
+
+pub(crate) fn serialized_panel_draft_ids(values: Vec<String>) -> Result<HashSet<ThreadId>> {
+    let mut ids = HashSet::default();
+    for value in values {
+        let panel: SerializedAgentPanel = serde_json::from_str(&value)?;
+        ids.extend(panel.new_draft_thread_id);
+        ids.extend(panel.last_active_thread.and_then(|thread| thread.thread_id));
+    }
+    Ok(ids)
+}
+
+pub(crate) fn live_draft_has_content(thread_id: ThreadId, cx: &App) -> bool {
+    crate::thread_worktree_archive::all_open_workspaces(cx)
+        .into_iter()
+        .filter_map(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+        .any(|panel| {
+            let panel = panel.read(cx);
+            let view = panel
+                .retained_threads
+                .get(&thread_id)
+                .or_else(|| {
+                    panel
+                        .draft_thread
+                        .as_ref()
+                        .filter(|view| view.read(cx).thread_id == thread_id)
+                })
+                .or_else(|| {
+                    panel
+                        .active_conversation_view()
+                        .filter(|view| view.read(cx).thread_id == thread_id)
+                });
+            view.is_some_and(|view| view.read(cx).draft_has_content(cx))
+        })
 }
 
 pub fn init(cx: &mut App) {
@@ -13220,6 +13249,23 @@ mod tests {
             );
         });
         message_editor.update_in(cx, |editor, window, cx| editor.set_text("", window, cx));
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("replacement", window, cx)
+        });
+        cx.executor().timer(Duration::from_secs(1)).await;
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(initial_thread_id)
+                    .is_some()
+            );
+        });
+        message_editor.update_in(cx, |editor, window, cx| editor.set_text("", window, cx));
+        panel.update_in(cx, |panel, window, cx| {
+            panel.new_thread(&NewThread, window, cx);
+        });
         cx.executor().timer(Duration::from_secs(1)).await;
         cx.run_until_parked();
         cx.update(|_, cx| {
