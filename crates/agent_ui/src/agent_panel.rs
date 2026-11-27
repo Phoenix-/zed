@@ -7848,9 +7848,13 @@ mod tests {
             cx.new(|cx| AgentPanel::new(workspace, window, cx))
         });
 
+        let connection = StubAgentConnection::new().with_agent_id("Test".into());
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("Default response".into()),
+        )]);
         panel_a.update_in(cx, |panel, window, cx| {
             panel.open_external_thread_with_server(
-                Rc::new(StubAgentServer::default_response()),
+                Rc::new(StubAgentServer::new(connection)),
                 window,
                 cx,
             );
@@ -13082,7 +13086,11 @@ mod tests {
             panel
         });
 
-        open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+        open_thread_with_connection(
+            &panel,
+            StubAgentConnection::new().with_agent_id(external_agent_id.clone()),
+            cx,
+        );
         send_message(&panel, cx);
         let thread_id = active_thread_id(&panel, cx);
         panel.update(cx, |panel, cx| panel.serialize(cx));
@@ -13150,7 +13158,11 @@ mod tests {
             panel
         });
 
-        crate::test_support::open_draft_with_connection(&panel, StubAgentConnection::new(), cx);
+        crate::test_support::open_draft_with_connection(
+            &panel,
+            StubAgentConnection::new().with_agent_id(external_agent_id.clone()),
+            cx,
+        );
         crate::test_support::type_draft_prompt(&panel, "Unsent draft", cx);
         let draft_thread_id = active_thread_id(&panel, cx);
         panel.update(cx, |panel, cx| panel.serialize(cx));

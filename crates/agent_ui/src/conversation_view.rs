@@ -18212,6 +18212,9 @@ pub(crate) mod tests {
 
         let active = active_thread(&conversation_view, cx);
         let thread = cx.read(|cx| active.read(cx).thread.clone());
+        thread.update(cx, |thread, _| thread.mark_session_bound());
+        conversation_view.update(cx, |_, cx| cx.emit(RootThreadUpdated));
+        cx.run_until_parked();
         let thread_id = conversation_view.read_with(cx, |view, _cx| view.thread_id);
         let updated_at = |cx: &VisualTestContext| {
             cx.read(|cx| {
@@ -18288,6 +18291,9 @@ pub(crate) mod tests {
         let active = active_thread(&conversation_view, cx);
         let title_editor = cx.read(|cx| active.read(cx).title_editor.clone());
         let thread = cx.read(|cx| active.read(cx).thread.clone());
+        thread.update(cx, |thread, _| thread.mark_session_bound());
+        conversation_view.update(cx, |_, cx| cx.emit(RootThreadUpdated));
+        cx.run_until_parked();
         let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
 
         let thread_id = conversation_view.read_with(cx, |view, _cx| view.thread_id);
