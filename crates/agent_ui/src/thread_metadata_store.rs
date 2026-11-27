@@ -549,6 +549,7 @@ pub struct ThreadMetadataStore {
     /// its session list. Zed doesn't stamp them: loading a thread, or entries
     /// the agent replays into it, would make it look active now.
     times_from_agent: HashSet<ThreadId>,
+    ephemeral_drafts: HashSet<ThreadId>,
     pending_thread_ops_tx: async_channel::Sender<DbOperation>,
     in_flight_archives: HashMap<ThreadId, (Task<()>, async_channel::Sender<()>)>,
     _db_operations_task: Task<()>,
@@ -751,6 +752,11 @@ impl ThreadMetadataStore {
                 };
 
                 this.update(cx, |this, cx| {
+                    let ephemeral = this
+                        .ephemeral_drafts
+                        .iter()
+                        .filter_map(|id| this.threads.get(id).cloned())
+                        .collect::<Vec<_>>();
                     this.threads.clear();
                     this.threads_by_paths.clear();
                     this.threads_by_main_paths.clear();
@@ -758,13 +764,23 @@ impl ThreadMetadataStore {
                     this.merged_thread_ids.extend(aliases);
 
                     for row in rows {
+                        if row.session_id.is_some() {
+                            this.ephemeral_drafts.remove(&row.thread_id);
+                        }
                         this.cache_thread_metadata(row);
+                    }
+
+                    for row in ephemeral {
+                        if !this.threads.contains_key(&row.thread_id) {
+                            this.cache_thread_metadata(row);
+                        }
                     }
 
                     this.remap_live_views(cx);
                     if let Some(protected) = crate::agent_panel::protected_draft_ids(cx).log_err() {
                         let obsolete = this
                             .entries()
+                            .filter(|thread| !this.ephemeral_drafts.contains(&thread.thread_id))
                             .filter(|thread| thread.session_id.is_none())
                             .filter(|thread| !protected.contains(&thread.thread_id))
                             .filter(|thread| {
@@ -855,6 +871,7 @@ impl ThreadMetadataStore {
     }
 
     fn save_internal_with_kind(&mut self, metadata: ThreadMetadata, imported: bool) {
+        self.ephemeral_drafts.remove(&metadata.thread_id);
         let mut original = self
             .merged_thread_ids
             .contains_key(&metadata.thread_id)
@@ -1433,6 +1450,7 @@ impl ThreadMetadataStore {
     }
 
     fn evict_metadata(&mut self, thread_id: ThreadId) {
+        self.ephemeral_drafts.remove(&thread_id);
         if let Some(thread) = self.threads.get(&thread_id) {
             if let Some(sid) = &thread.session_id
                 && self.threads_by_session.get(sid) == Some(&thread_id)
@@ -1604,14 +1622,32 @@ impl ThreadMetadataStore {
                                 protect_panels,
                                 view,
                             ) => {
-                                if db
+                                let outcome = db
                                     .prune_empty_draft(thread_id, protect_panels)
                                     .await
-                                    .log_err()
-                                    == Some(true)
-                                {
+                                    .log_err();
+                                let absent = if outcome == Some(false) {
+                                    candidate.as_ref().is_some_and(|candidate| {
+                                        candidate.thread_id == thread_id
+                                            && db.list().log_err().is_some_and(|rows| {
+                                                !rows
+                                                    .iter()
+                                                    .any(|row| row.thread_id == candidate.thread_id)
+                                            })
+                                    })
+                                } else {
+                                    false
+                                };
+                                if outcome == Some(true) || absent {
                                     if let Some(candidate) = candidate {
                                         this.update(cx, |this, cx| {
+                                            if absent
+                                                && !this
+                                                    .ephemeral_drafts
+                                                    .contains(&candidate.thread_id)
+                                            {
+                                                return;
+                                            }
                                             this.finish_prune(
                                                 &candidate,
                                                 protect_panels,
@@ -1640,6 +1676,7 @@ impl ThreadMetadataStore {
             conversation_subscriptions: HashMap::default(),
             conversation_views: HashMap::default(),
             times_from_agent: HashSet::default(),
+            ephemeral_drafts: HashSet::default(),
             pending_thread_ops_tx: tx,
             in_flight_archives: HashMap::default(),
             _db_operations_task,
@@ -1673,18 +1710,14 @@ impl ThreadMetadataStore {
             return;
         }
         let is_draft = thread_ref.is_draft_thread();
-        if is_draft
+        let empty_ephemeral = is_draft
             && view.is_ephemeral_draft
             && !view.draft_has_content(cx)
             && !crate::draft_prompt_store::resolved_draft_has_user_content(
                 self.resolve_thread_id(thread_id),
                 &crate::thread_worktree_archive::all_open_workspaces(cx),
                 cx,
-            )
-        {
-            self.prune_empty_draft(thread_id, Some(conversation_view.downgrade()));
-            return;
-        }
+            );
         let existing_thread = self.entry(thread_id);
 
         // Draft session IDs may change on reload, so let's not save them until they're valid
@@ -1760,7 +1793,22 @@ impl ThreadMetadataStore {
             archived,
         };
 
-        self.save(metadata, cx);
+        if empty_ephemeral {
+            self.evict_metadata(thread_id);
+            self.ephemeral_drafts.insert(thread_id);
+            self.cache_thread_metadata(metadata);
+            self.pending_thread_ops_tx
+                .try_send(DbOperation::PruneEmptyDraft(
+                    thread_id,
+                    None,
+                    false,
+                    Some(conversation_view.downgrade()),
+                ))
+                .log_err();
+            cx.notify();
+        } else {
+            self.save(metadata, cx);
+        }
     }
 }
 
@@ -4208,10 +4256,18 @@ mod tests {
         let session_id = thread.read_with(&vcx, |t, _| t.session_id().clone());
         let thread_id = crate::test_support::active_thread_id(&panel, &vcx);
 
-        // Empty drafts have no metadata row.
+        // Empty drafts have cache metadata but no database row.
         cx.read(|cx| {
             let store = ThreadMetadataStore::global(cx).read(cx);
-            assert!(store.entry(thread_id).is_none());
+            assert!(store.entry(thread_id).is_some());
+            assert!(
+                store
+                    .db
+                    .list()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.thread_id != thread_id)
+            );
         });
 
         // A title alone does not make an empty draft persistent.
@@ -4222,7 +4278,15 @@ mod tests {
 
         cx.read(|cx| {
             let store = ThreadMetadataStore::global(cx).read(cx);
-            assert!(store.entry(thread_id).is_none());
+            assert!(store.entry(thread_id).is_some());
+            assert!(
+                store
+                    .db
+                    .list()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.thread_id != thread_id)
+            );
         });
 
         // Pushing content promotes the draft: session_id is now populated.

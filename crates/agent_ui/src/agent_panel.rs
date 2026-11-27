@@ -3330,8 +3330,7 @@ impl AgentPanel {
     }
 
     /// Moves a conversation view into the ephemeral `draft_thread` slot,
-    /// cleaning up any previous ephemeral draft and deleting the thread's
-    /// metadata so it no longer appears in the sidebar.
+    /// cleaning up any previous ephemeral draft.
     fn set_ephemeral_draft(
         &mut self,
         conversation_view: Entity<ConversationView>,
@@ -9210,6 +9209,32 @@ mod tests {
             panel.serialize(cx);
         });
         cx.run_until_parked();
+        let draft_id = active_thread_id(&panel, cx);
+        cx.update(|_, cx| {
+            let store = ThreadMetadataStore::global(cx);
+            assert!(store.read(cx).entry(draft_id).is_some());
+            assert!(
+                store
+                    .read(cx)
+                    .db
+                    .list()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.thread_id != draft_id)
+            );
+            store.update(cx, |store, cx| {
+                let _ = store.reload(cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(draft_id)
+                    .is_some()
+            )
+        });
         let async_cx = cx.update(|window, cx| window.to_async(cx));
         let restored = AgentPanel::load(workspace.downgrade(), async_cx)
             .await
@@ -9219,7 +9244,16 @@ mod tests {
             panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
         });
         cx.run_until_parked();
-        cx.update(|_, cx| assert!(ThreadMetadataStore::global(cx).read(cx).is_empty()));
+        cx.update(|_, cx| {
+            let store = ThreadMetadataStore::global(cx);
+            assert!(store.read(cx).db.list().unwrap().is_empty());
+            assert!(
+                store
+                    .read(cx)
+                    .entries()
+                    .all(|entry| entry.session_id.is_none())
+            );
+        });
     }
 
     #[gpui::test]
@@ -9282,10 +9316,18 @@ mod tests {
         let draft_session_id = active_session_id(&panel, cx);
         let thread_id = active_thread_id(&panel, cx);
 
-        // An empty draft has no metadata row.
+        // An empty draft is available to the sidebar without a database row.
         cx.update(|_window, cx| {
             let store = ThreadMetadataStore::global(cx).read(cx);
-            assert!(store.entry(thread_id).is_none());
+            assert!(store.entry(thread_id).is_some());
+            assert!(
+                store
+                    .db
+                    .list()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.thread_id != thread_id)
+            );
         });
 
         // Type into the message editor; the editor observer pushes the text
@@ -9295,11 +9337,15 @@ mod tests {
         panel.update(cx, |panel, cx| panel.serialize(cx));
         cx.run_until_parked();
         cx.update(|_window, cx| {
+            let store = ThreadMetadataStore::global(cx).read(cx);
+            assert!(store.entry(thread_id).is_some());
             assert!(
-                ThreadMetadataStore::global(cx)
-                    .read(cx)
-                    .entry(thread_id)
-                    .is_some()
+                store
+                    .db
+                    .list()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.thread_id == thread_id)
             );
         });
 
@@ -13562,7 +13608,7 @@ mod tests {
                 ThreadMetadataStore::global(cx)
                     .read(cx)
                     .entry(initial_thread_id)
-                    .is_none()
+                    .is_some()
             );
         });
         panel.read_with(cx, |panel, cx| {
@@ -13629,7 +13675,7 @@ mod tests {
         cx.update(|_, cx| {
             let store = ThreadMetadataStore::global(cx).read(cx);
             assert!(store.entry(initial_thread_id).is_some());
-            assert!(store.entry(active_thread_id).is_none());
+            assert!(store.entry(active_thread_id).is_some());
         });
         panel.update_in(cx, |panel, window, cx| {
             panel.activate_retained_thread(initial_thread_id, false, window, cx);
@@ -13640,7 +13686,7 @@ mod tests {
                 ThreadMetadataStore::global(cx)
                     .read(cx)
                     .entry(active_thread_id)
-                    .is_none()
+                    .is_some()
             );
         });
         message_editor.update_in(cx, |editor, window, cx| editor.set_text("", window, cx));
@@ -13664,11 +13710,14 @@ mod tests {
         cx.executor().timer(Duration::from_secs(1)).await;
         cx.run_until_parked();
         cx.update(|_, cx| {
+            let store = ThreadMetadataStore::global(cx).read(cx);
             assert!(
-                ThreadMetadataStore::global(cx)
-                    .read(cx)
-                    .entry(initial_thread_id)
-                    .is_none()
+                store
+                    .db
+                    .list()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.thread_id != initial_thread_id)
             );
         });
     }
@@ -15323,7 +15372,7 @@ mod tests {
                 ThreadMetadataStore::global(cx)
                     .read(cx)
                     .entry(no_override_id)
-                    .is_none()
+                    .is_some()
             );
         });
 
