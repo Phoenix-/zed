@@ -326,6 +326,24 @@ pub struct ThreadMetadata {
 }
 
 impl ThreadMetadata {
+    fn merge_session_state(&mut self, other: &Self) {
+        if self.title_override.is_none() {
+            self.title_override = other.title_override.clone();
+        }
+        if self.title.is_none() {
+            self.title = other.title.clone();
+        }
+        self.interacted_at = self.interacted_at.max(other.interacted_at);
+        self.created_at = match (self.created_at, other.created_at) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (left, right) => left.or(right),
+        };
+        self.updated_at = self.updated_at.max(other.updated_at);
+        self.archived |= other.archived;
+        for (main, folder) in other.worktree_paths.ordered_pairs() {
+            self.worktree_paths.add_path(main, folder);
+        }
+    }
     /// A thread is a draft until its first message is sent, at which point
     /// it gets an ACP `session_id`.
     pub fn is_draft(&self) -> bool {
@@ -504,6 +522,7 @@ pub struct ThreadMetadataStore {
     threads_by_paths: HashMap<PathList, HashSet<ThreadId>>,
     threads_by_main_paths: HashMap<PathList, HashSet<ThreadId>>,
     threads_by_session: HashMap<acp::SessionId, ThreadId>,
+    merged_thread_ids: HashMap<ThreadId, ThreadId>,
     reload_task: Option<Shared<Task<()>>>,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
     /// Threads whose agent reports when their sessions were last active, in
@@ -663,8 +682,10 @@ impl ThreadMetadataStore {
         let db = self.db.clone();
         self.reload_task.take();
 
-        let list_task = cx
-            .background_spawn(async move { db.list().context("Failed to fetch sidebar metadata") });
+        let list_task = cx.background_spawn(async move {
+            db.ensure_session_identity().await?;
+            db.list().context("Failed to fetch sidebar metadata")
+        });
 
         let reload_task = cx
             .spawn(async move |this, cx| {
@@ -744,6 +765,15 @@ impl ThreadMetadataStore {
     }
 
     fn save_internal(&mut self, metadata: ThreadMetadata) {
+        let metadata = if let Some(canonical) = self.merged_thread_ids.get(&metadata.thread_id)
+            && let Some(existing) = self.threads.get(canonical)
+        {
+            let mut merged = existing.clone();
+            merged.merge_session_state(&metadata);
+            merged
+        } else {
+            metadata
+        };
         if let Some(thread) = self.threads.get(&metadata.thread_id) {
             if thread.folder_paths() != metadata.folder_paths() {
                 if let Some(thread_ids) = self.threads_by_paths.get_mut(thread.folder_paths()) {
@@ -788,6 +818,30 @@ impl ThreadMetadataStore {
                 .entry(metadata.main_worktree_paths().clone())
                 .or_default()
                 .insert(metadata.thread_id);
+        }
+    }
+
+    fn reconcile_merged_thread(&mut self, old: ThreadId, canonical: ThreadMetadata) {
+        let canonical_id = canonical.thread_id;
+        if old == canonical_id {
+            return;
+        }
+        self.merged_thread_ids.insert(old, canonical_id);
+        let old_metadata = self.threads.remove(&old);
+        let mut metadata = self.threads.remove(&canonical_id).unwrap_or(canonical);
+        if let Some(old_metadata) = old_metadata {
+            metadata.merge_session_state(&old_metadata);
+        }
+        if self.times_from_agent.remove(&old) {
+            self.times_from_agent.insert(canonical_id);
+        }
+        self.threads.insert(canonical_id, metadata);
+        self.threads_by_paths.clear();
+        self.threads_by_main_paths.clear();
+        self.threads_by_session.clear();
+        let rows = self.threads.values().cloned().collect::<Vec<_>>();
+        for row in rows {
+            self.cache_thread_metadata(row);
         }
     }
 
@@ -1241,9 +1295,9 @@ impl ThreadMetadataStore {
         .detach();
 
         let (tx, rx) = async_channel::unbounded();
-        let _db_operations_task = cx.background_spawn({
+        let _db_operations_task = cx.spawn({
             let db = db.clone();
-            async move {
+            async move |this, cx| {
                 while let Ok(first_update) = rx.recv().await {
                     let mut updates = vec![first_update];
                     while let Ok(update) = rx.try_recv() {
@@ -1253,7 +1307,14 @@ impl ThreadMetadataStore {
                     for operation in updates {
                         match operation {
                             DbOperation::Upsert(metadata) => {
-                                db.save(metadata).await.log_err();
+                                let old = metadata.thread_id;
+                                if let Some(canonical) = db.save(metadata).await.log_err() {
+                                    this.update(cx, |this, cx| {
+                                        this.reconcile_merged_thread(old, canonical);
+                                        cx.notify();
+                                    })
+                                    .log_err();
+                                }
                             }
                             DbOperation::Delete(thread_id) => {
                                 db.delete(thread_id).await.log_err();
@@ -1270,6 +1331,7 @@ impl ThreadMetadataStore {
             threads_by_paths: HashMap::default(),
             threads_by_main_paths: HashMap::default(),
             threads_by_session: HashMap::default(),
+            merged_thread_ids: HashMap::default(),
             reload_task: None,
             conversation_subscriptions: HashMap::default(),
             times_from_agent: HashSet::default(),
@@ -1501,12 +1563,52 @@ impl Domain for ThreadMetadataDb {
         sql!(
             ALTER TABLE sidebar_threads ADD COLUMN title_override TEXT;
         ),
+        r#"
+            ALTER TABLE sidebar_threads ADD COLUMN session_remote_key TEXT NOT NULL DEFAULT '';
+            CREATE TABLE IF NOT EXISTS sidebar_thread_aliases(
+                old_thread_id BLOB PRIMARY KEY,
+                canonical_thread_id BLOB NOT NULL
+            ) STRICT;
+        "#,
     ];
 }
 
 db::static_connection!(ThreadMetadataDb, []);
 
 impl ThreadMetadataDb {
+    async fn ensure_session_identity(&self) -> anyhow::Result<()> {
+        self.write(|conn| {
+            conn.with_savepoint("session_identity_migration", || {
+                conn.exec("UPDATE sidebar_threads SET thread_id = thread_id WHERE 0")?()?;
+                let indexed = conn.select_row::<i64>(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' \
+                     AND name = 'sidebar_threads_session_identity'",
+                )?()?.unwrap_or(0) != 0;
+                if indexed {
+                    return Ok(());
+                }
+                let rows = conn.select::<ThreadMetadata>(Self::LIST_QUERY)?()?;
+                let mut sessions = HashSet::default();
+                for row in rows {
+                    let remote = row.remote_connection.as_ref()
+                        .map(|remote| remote::remote_connection_identity(remote).persistence_key())
+                        .unwrap_or_default();
+                    conn.exec_bound::<(String, ThreadId)>(
+                        "UPDATE sidebar_threads SET session_remote_key = ?1 WHERE thread_id = ?2",
+                    )?((remote.clone(), row.thread_id))?;
+                    if let Some(session) = row.session_id.as_ref()
+                        && !sessions.insert((row.agent_id.clone(), remote, session.clone()))
+                    {
+                        Self::save_on_connection(conn, row)?;
+                    }
+                }
+                conn.exec("CREATE UNIQUE INDEX sidebar_threads_session_identity \
+                    ON sidebar_threads(COALESCE(agent_id, 'Zed Agent'), session_remote_key, session_id) \
+                    WHERE session_id IS NOT NULL")?()?;
+                Ok(())
+            })
+        }).await
+    }
     #[allow(dead_code)]
     pub fn list_ids(&self) -> anyhow::Result<Vec<ThreadId>> {
         self.select::<ThreadId>(
@@ -1533,7 +1635,61 @@ impl ThreadMetadataDb {
     /// Drafts are persisted with `session_id = None`. They get a real
     /// session_id on promotion (when the first message is sent) and
     /// then flow through this same upsert path.
-    pub async fn save(&self, row: ThreadMetadata) -> anyhow::Result<()> {
+    pub async fn save(&self, row: ThreadMetadata) -> anyhow::Result<ThreadMetadata> {
+        self.ensure_session_identity().await?;
+        self.write(move |conn| Self::save_on_connection(conn, row))
+            .await
+    }
+
+    fn save_on_connection(
+        conn: &db::sqlez::connection::Connection,
+        row: ThreadMetadata,
+    ) -> anyhow::Result<ThreadMetadata> {
+        conn.with_savepoint("save_thread_metadata", || {
+        conn.exec("UPDATE sidebar_threads SET thread_id = thread_id WHERE 0")?()?;
+        let mut row = row;
+        let alias = conn.select_row_bound::<ThreadId, ThreadId>(
+            "SELECT canonical_thread_id FROM sidebar_thread_aliases WHERE old_thread_id = ?1",
+        )?(row.thread_id)?;
+        if row.session_id.is_some() || alias.is_some() {
+            let owner = conn.select::<ThreadMetadata>(Self::LIST_QUERY)?()?
+                .into_iter().find(|existing| {
+                existing.thread_id != row.thread_id
+                    && (alias == Some(existing.thread_id) || (row.session_id.is_some()
+                    && existing.session_id == row.session_id
+                    && existing.agent_id == row.agent_id
+                    && existing.remote_connection.as_ref()
+                        .map(|remote| remote::remote_connection_identity(remote).persistence_key())
+                        == row.remote_connection.as_ref()
+                            .map(|remote| remote::remote_connection_identity(remote).persistence_key())))
+            });
+            if let Some(mut owner) = owner {
+                owner.merge_session_state(&row);
+                conn.exec_bound::<(ThreadId, ThreadId)>(
+                    "INSERT OR IGNORE INTO thread_archived_worktrees(thread_id, archived_worktree_id) \
+                     SELECT ?1, archived_worktree_id FROM thread_archived_worktrees WHERE thread_id = ?2",
+                )?((owner.thread_id, row.thread_id))?;
+                conn.exec_bound::<(ThreadId, ThreadId)>(
+                    "UPDATE sidebar_thread_aliases SET canonical_thread_id = ?1 WHERE canonical_thread_id = ?2",
+                )?((owner.thread_id, row.thread_id))?;
+                conn.exec_bound::<(ThreadId, ThreadId)>(
+                    "INSERT OR REPLACE INTO sidebar_thread_aliases(old_thread_id, canonical_thread_id) VALUES (?1, ?2)",
+                )?((row.thread_id, owner.thread_id))?;
+                let has_kvp = conn.select_row::<i64>(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'scoped_kv_store'",
+                )?()?.unwrap_or(0) != 0;
+                if has_kvp {
+                    conn.exec_bound::<(String, String)>(
+                        "INSERT OR IGNORE INTO scoped_kv_store(namespace, key, value) \
+                         SELECT namespace, ?1, value FROM scoped_kv_store \
+                         WHERE namespace = 'agent_draft_prompts' AND key = ?2",
+                    )?((owner.thread_id.to_key_string(), row.thread_id.to_key_string()))?;
+                }
+                conn.exec_bound::<ThreadId>("DELETE FROM thread_archived_worktrees WHERE thread_id = ?1")?(row.thread_id)?;
+                conn.exec_bound::<ThreadId>("DELETE FROM sidebar_threads WHERE thread_id = ?1")?(row.thread_id)?;
+                row = owner;
+            }
+        }
         let session_id = row.session_id.as_ref().map(|s| s.0.clone());
         let agent_id = if row.agent_id.as_ref() == ZED_AGENT_ID.as_ref() {
             None
@@ -1567,13 +1723,13 @@ impl ThreadMetadataDb {
             .map(serde_json::to_string)
             .transpose()
             .context("serialize thread metadata remote connection")?;
+        let session_remote_key = row.remote_connection.as_ref().map(|remote| remote::remote_connection_identity(remote).persistence_key()).unwrap_or_default();
         let title_override = row.title_override.as_ref().map(|t| t.to_string());
         let thread_id = row.thread_id;
         let archived = row.archived;
 
-        self.write(move |conn| {
-            let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override) \
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+            let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, session_remote_key) \
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
                        ON CONFLICT(thread_id) DO UPDATE SET \
                            session_id = COALESCE(excluded.session_id, sidebar_threads.session_id), \
                            agent_id = excluded.agent_id, \
@@ -1587,7 +1743,8 @@ impl ThreadMetadataDb {
                            main_worktree_paths = excluded.main_worktree_paths, \
                            main_worktree_paths_order = excluded.main_worktree_paths_order, \
                            remote_connection = excluded.remote_connection, \
-                           title_override = excluded.title_override";
+                           title_override = excluded.title_override, \
+                           session_remote_key = excluded.session_remote_key";
             let mut stmt = Statement::prepare(conn, sql)?;
             let mut i = stmt.bind(&thread_id, 1)?;
             i = stmt.bind(&session_id, i)?;
@@ -1602,10 +1759,11 @@ impl ThreadMetadataDb {
             i = stmt.bind(&main_worktree_paths, i)?;
             i = stmt.bind(&main_worktree_paths_order, i)?;
             i = stmt.bind(&remote_connection, i)?;
-            stmt.bind(&title_override, i)?;
-            stmt.exec()
+            i = stmt.bind(&title_override, i)?;
+            stmt.bind(&session_remote_key, i)?;
+            stmt.exec()?;
+            Ok(row)
         })
-        .await
     }
 
     /// Delete metadata for a single thread.
@@ -1802,8 +1960,9 @@ impl Column for ThreadMetadata {
             .transpose()
             .context("deserialize thread metadata remote connection")?;
 
-        let worktree_paths = WorktreePaths::from_path_lists(main_worktree_paths, folder_paths)
-            .unwrap_or_else(|_| WorktreePaths::default());
+        let worktree_paths =
+            WorktreePaths::from_path_lists(main_worktree_paths, folder_paths.clone())
+                .unwrap_or_else(|_| WorktreePaths::from_folder_paths(&folder_paths));
 
         let thread_id = ThreadId(thread_id_uuid);
 
@@ -1983,6 +2142,123 @@ mod tests {
         metadata.title_override = None;
         assert_eq!(metadata.title().as_deref(), Some("Agent Generated Title"));
         assert_eq!(metadata.display_title().as_ref(), "Agent Generated Title");
+    }
+
+    #[gpui::test]
+    async fn test_stale_store_reconciles_duplicate_session(cx: &mut TestAppContext) {
+        init_test(cx);
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_DB_TWO_STORES",
+        )));
+        let (first, second) = cx.update(|cx| {
+            (
+                cx.new(|cx| ThreadMetadataStore::new(db.clone(), cx)),
+                cx.new(|cx| ThreadMetadataStore::new(db.clone(), cx)),
+            )
+        });
+        cx.run_until_parked();
+        let original = make_metadata("shared", "first", Utc::now(), PathList::default());
+        let original_id = original.thread_id;
+        let duplicate = make_metadata("shared", "second", Utc::now(), PathList::default());
+        let duplicate_id = duplicate.thread_id;
+        first.update(cx, |store, cx| store.save(original, cx));
+        cx.run_until_parked();
+        second.update(cx, |store, cx| store.save(duplicate, cx));
+        cx.run_until_parked();
+        assert_eq!(db.list().unwrap().len(), 1);
+        second.read_with(cx, |store, _| {
+            assert!(store.entry(duplicate_id).is_none());
+            assert!(store.entry(original_id).is_some());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_session_identity_distinguishes_agents_and_remote_hosts(_cx: &mut TestAppContext) {
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_DB_DISTINCT_SESSION_SOURCES",
+        )));
+        let local = make_metadata("same", "local", Utc::now(), PathList::default());
+        let mut agent = make_metadata("same", "agent", Utc::now(), PathList::default());
+        agent.agent_id = AgentId::new("another-agent");
+        let mut first_host = make_metadata("same", "first", Utc::now(), PathList::default());
+        first_host.remote_connection = Some(RemoteConnectionOptions::Wsl(WslConnectionOptions {
+            distro_name: "first".into(),
+            user: None,
+        }));
+        let mut second_host = first_host.clone();
+        second_host.thread_id = ThreadId::new();
+        second_host.remote_connection = Some(RemoteConnectionOptions::Wsl(WslConnectionOptions {
+            distro_name: "second".into(),
+            user: None,
+        }));
+        for row in [local, agent, first_host, second_host] {
+            db.save(row).await.unwrap();
+        }
+        assert_eq!(db.list().unwrap().len(), 4);
+        let duplicate = ThreadId::new();
+        assert!(db.write(move |conn| {
+            conn.exec_bound::<ThreadId>("INSERT INTO sidebar_threads(thread_id, session_id, title, updated_at, session_remote_key) VALUES (?1, 'same', 'duplicate', '2025-01-01T00:00:00Z', '')")?(duplicate)
+        }).await.is_err());
+    }
+
+    #[gpui::test]
+    async fn test_session_identity_migration_merges_existing_duplicates(_cx: &mut TestAppContext) {
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_DB_MIGRATE_SESSION_IDENTITIES",
+        )));
+        let first = ThreadId::new();
+        let second = ThreadId::new();
+        db.write(move |conn| {
+            conn.exec("CREATE TABLE scoped_kv_store(namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(namespace, key)) STRICT")?()?;
+            conn.exec("INSERT INTO archived_git_worktrees(id, worktree_path, main_repo_path) VALUES (1, '/worktree', '/main')")?()?;
+            conn.exec_bound::<ThreadId>("INSERT INTO thread_archived_worktrees(thread_id, archived_worktree_id) VALUES (?1, 1)")?(first)?;
+            conn.exec_bound::<String>("INSERT INTO scoped_kv_store(namespace, key, value) VALUES ('agent_draft_prompts', ?1, 'draft')")?(first.to_key_string())?;
+            conn.exec_bound::<(ThreadId, ThreadId)>(
+                "INSERT INTO sidebar_threads(thread_id, session_id, title, updated_at, archived, title_override, folder_paths, folder_paths_order) VALUES (?1, 'same', 'first', '2025-01-01T00:00:00Z', 1, 'User title', '/first', '0'), (?2, 'same', 'second', '2025-01-02T00:00:00Z', 0, NULL, '/second', '0')",
+            )?((first, second))
+        }).await.unwrap();
+        db.ensure_session_identity().await.unwrap();
+        let rows = db.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title_override.as_deref(), Some("User title"));
+        assert!(rows[0].archived);
+        assert_eq!(rows[0].folder_paths().paths().len(), 2);
+        let links = db
+            .select_row_bound::<ThreadId, i64>(
+                "SELECT COUNT(*) FROM thread_archived_worktrees WHERE thread_id = ?1",
+            )
+            .unwrap()(rows[0].thread_id)
+        .unwrap();
+        assert_eq!(links, Some(1));
+        let prompt = db.select_row_bound::<String, String>("SELECT value FROM scoped_kv_store WHERE namespace = 'agent_draft_prompts' AND key = ?1").unwrap()(rows[0].thread_id.to_key_string()).unwrap();
+        assert_eq!(prompt.as_deref(), Some("draft"));
+        let index_exists = db.select_row::<i64>("SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = 'sidebar_threads_session_identity'").unwrap()().unwrap();
+        assert_eq!(index_exists, Some(1));
+    }
+
+    #[gpui::test]
+    async fn test_database_merges_duplicate_session_user_state(_cx: &mut TestAppContext) {
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_DB_MERGE_SESSION",
+        )));
+        let mut original = make_metadata("session-1", "First", Utc::now(), PathList::default());
+        original.title_override = Some("User title".into());
+        original.archived = true;
+        original.interacted_at = Some(Utc::now());
+        let original_id = original.thread_id;
+        db.save(original.clone()).await.unwrap();
+
+        let mut duplicate = make_metadata("session-1", "Second", Utc::now(), PathList::default());
+        db.save(duplicate.clone()).await.unwrap();
+        duplicate.session_id = None;
+        db.save(duplicate).await.unwrap();
+
+        let rows = db.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].thread_id, original_id);
+        assert_eq!(rows[0].title_override, original.title_override);
+        assert_eq!(rows[0].interacted_at, original.interacted_at);
+        assert!(rows[0].archived);
     }
 
     #[gpui::test]
