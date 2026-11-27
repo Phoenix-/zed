@@ -1336,6 +1336,11 @@ impl AgentPanel {
                         Ok(Some((store, reload_task))) => {
                             reload_task.await;
                             let thread_id = store.read_with(cx, |store, _cx| {
+                                if info.thread_id.is_some_and(|id| {
+                                    store.resolve_thread_id(id) != id && store.entry(id).is_none()
+                                }) {
+                                    return None;
+                                }
                                 let primary = info.thread_id.and_then(|tid| store.entry(tid));
                                 let fallback = info.session_id.as_ref().and_then(|sid| {
                                     store.entry_by_session(&acp_v2::SessionId::new(sid.clone()))
@@ -3278,7 +3283,15 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let conversation_view = if let Some(view) = self.remove_retained_thread(&id) {
+        let id = ThreadMetadataStore::try_global(cx)
+            .map(|store| store.read(cx).resolve_thread_id(id))
+            .unwrap_or(id);
+        let retained_id = self
+            .retained_threads
+            .iter()
+            .find_map(|(key, view)| (view.read(cx).thread_id == id).then_some(*key))
+            .unwrap_or(id);
+        let conversation_view = if let Some(view) = self.remove_retained_thread(&retained_id) {
             self.try_make_empty_draft_ephemeral(view.clone(), cx);
             view
         } else if let Some(draft) = &self.draft_thread {
@@ -3330,7 +3343,15 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.remove_retained_thread(&id);
+        let id = ThreadMetadataStore::try_global(cx)
+            .map(|store| store.read(cx).resolve_thread_id(id))
+            .unwrap_or(id);
+        let retained_id = self
+            .retained_threads
+            .iter()
+            .find_map(|(key, view)| (view.read(cx).thread_id == id).then_some(*key))
+            .unwrap_or(id);
+        self.remove_retained_thread(&retained_id);
         ThreadMetadataStore::global(cx).update(cx, |store, cx| {
             store.delete(id, cx);
         });
@@ -3417,9 +3438,13 @@ impl AgentPanel {
     }
 
     pub fn editor_text_if_in_memory(&self, id: ThreadId, cx: &App) -> Option<Option<String>> {
+        let id = ThreadMetadataStore::try_global(cx)
+            .map(|store| store.read(cx).resolve_thread_id(id))
+            .unwrap_or(id);
         let cv = self
             .retained_threads
-            .get(&id)
+            .values()
+            .find(|view| view.read(cx).thread_id == id)
             .or_else(|| {
                 self.draft_thread
                     .as_ref()
@@ -3447,9 +3472,13 @@ impl AgentPanel {
         id: ThreadId,
         cx: &App,
     ) -> Option<Vec<acp_v2::ContentBlock>> {
+        let id = ThreadMetadataStore::try_global(cx)
+            .map(|store| store.read(cx).resolve_thread_id(id))
+            .unwrap_or(id);
         let cv = self
             .retained_threads
-            .get(&id)
+            .values()
+            .find(|view| view.read(cx).thread_id == id)
             .or_else(|| {
                 self.draft_thread
                     .as_ref()
@@ -4258,6 +4287,11 @@ impl AgentPanel {
         conversation_view: Entity<ConversationView>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(old) = self.retained_threads.iter().find_map(|(id, view)| {
+            (*id != thread_id && view.entity_id() == conversation_view.entity_id()).then_some(*id)
+        }) {
+            self.remove_retained_thread(&old);
+        }
         self.retained_threads
             .insert(thread_id, conversation_view.clone());
         self.observe_retained_thread(thread_id, conversation_view, cx);
@@ -4507,6 +4541,9 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let thread_id = ThreadMetadataStore::try_global(cx)
+            .map(|store| store.read(cx).resolve_thread_id(thread_id))
+            .unwrap_or(thread_id);
         if let Some(store) = ThreadMetadataStore::try_global(cx) {
             store.update(cx, |store, cx| {
                 store.unarchive(thread_id, cx);
@@ -4537,7 +4574,12 @@ impl AgentPanel {
             );
             return;
         }
-        if let Some(conversation_view) = self.remove_retained_thread(&thread_id) {
+        let retained_id = self
+            .retained_threads
+            .iter()
+            .find_map(|(key, view)| (view.read(cx).thread_id == thread_id).then_some(*key))
+            .unwrap_or(thread_id);
+        if let Some(conversation_view) = self.remove_retained_thread(&retained_id) {
             self.try_make_empty_draft_ephemeral(conversation_view.clone(), cx);
             self.set_base_view(
                 BaseView::AgentThread { conversation_view },
@@ -8993,6 +9035,37 @@ mod tests {
         panel.update(cx, |panel, cx| panel.serialize(cx));
         cx.run_until_parked();
 
+        // The serialized panel may still reference a merged-away thread.
+        let store = cx.update(|_window, cx| ThreadMetadataStore::global(cx));
+        let (db, mut canonical) = store.read_with(cx, |store, _| {
+            (store.db.clone(), store.entry(thread_id).unwrap().clone())
+        });
+        let canonical_id = ThreadId::new();
+        db.delete(thread_id).await.unwrap();
+        canonical.thread_id = canonical_id;
+        db.save(canonical).await.unwrap();
+        db.write(move |conn| {
+            conn.exec_bound::<(ThreadId, ThreadId)>(
+                "INSERT INTO sidebar_thread_aliases(old_thread_id, canonical_thread_id) VALUES (?1, ?2)",
+            )?((thread_id, canonical_id))
+        }).await.unwrap();
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.entry(thread_id).unwrap().thread_id, canonical_id);
+        });
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_thread_id(cx), Some(canonical_id));
+        });
+        let workspace_id = workspace.read_with(cx, |workspace, _| workspace.database_id().unwrap());
+        let kvp = cx.update(|_, cx| KeyValueStore::global(cx));
+        let mut persisted = read_serialized_panel(workspace_id, &kvp).unwrap();
+        let active = persisted.last_active_thread.as_mut().unwrap();
+        active.thread_id = Some(thread_id);
+        active.session_id = None;
+        save_serialized_panel(workspace_id, persisted, kvp)
+            .await
+            .unwrap();
+
         let async_cx = cx.update(|window, cx| window.to_async(cx));
         let loaded_panel = AgentPanel::load(workspace.downgrade(), async_cx)
             .await
@@ -9005,7 +9078,7 @@ mod tests {
             let active_id = panel.active_thread_id(cx);
             assert_eq!(
                 active_id,
-                Some(thread_id),
+                Some(canonical_id),
                 "loaded panel should restore the promoted thread"
             );
             assert!(

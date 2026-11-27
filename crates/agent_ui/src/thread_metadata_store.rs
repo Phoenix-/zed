@@ -358,7 +358,7 @@ impl ThreadMetadata {
             (left, right) => left.or(right),
         };
         self.updated_at = self.updated_at.max(other.updated_at);
-        self.archived |= other.archived;
+        self.archived &= other.archived;
         for (main, folder) in other.worktree_paths.ordered_pairs() {
             self.worktree_paths.add_path(main, folder);
         }
@@ -536,7 +536,7 @@ pub struct ArchivedGitWorktree {
 ///
 /// Listens to ConversationView events and updates metadata when the root thread changes.
 pub struct ThreadMetadataStore {
-    db: ThreadMetadataDb,
+    pub(crate) db: ThreadMetadataDb,
     threads: HashMap<ThreadId, ThreadMetadata>,
     threads_by_paths: HashMap<PathList, HashSet<ThreadId>>,
     threads_by_main_paths: HashMap<PathList, HashSet<ThreadId>>,
@@ -544,6 +544,7 @@ pub struct ThreadMetadataStore {
     merged_thread_ids: HashMap<ThreadId, ThreadId>,
     reload_task: Option<Shared<Task<()>>>,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
+    conversation_views: HashMap<gpui::EntityId, gpui::WeakEntity<crate::ConversationView>>,
     /// Threads whose agent reports when their sessions were last active, in
     /// its session list. Zed doesn't stamp them: loading a thread, or entries
     /// the agent replays into it, would make it look active now.
@@ -558,15 +559,6 @@ enum DbOperation {
     Upsert(ThreadMetadata),
     Import(ThreadMetadata),
     Delete(ThreadId),
-}
-
-impl DbOperation {
-    fn id(&self) -> ThreadId {
-        match self {
-            DbOperation::Upsert(thread) | DbOperation::Import(thread) => thread.thread_id,
-            DbOperation::Delete(thread_id) => *thread_id,
-        }
-    }
 }
 
 /// Override for the test DB name used by `ThreadMetadataStore::init_global`.
@@ -631,7 +623,14 @@ impl ThreadMetadataStore {
 
     /// Returns the metadata for a specific thread, if it exists.
     pub fn entry(&self, thread_id: ThreadId) -> Option<&ThreadMetadata> {
-        self.threads.get(&thread_id)
+        self.threads.get(&self.resolve_thread_id(thread_id))
+    }
+
+    pub(crate) fn resolve_thread_id(&self, thread_id: ThreadId) -> ThreadId {
+        self.merged_thread_ids
+            .get(&thread_id)
+            .copied()
+            .unwrap_or(thread_id)
     }
 
     /// Returns the metadata for a thread identified by its ACP session ID.
@@ -723,18 +722,21 @@ impl ThreadMetadataStore {
             .filter(move |s| s.matches_remote_connection(remote_connection))
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) -> Shared<Task<()>> {
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) -> Shared<Task<()>> {
         let db = self.db.clone();
         self.reload_task.take();
 
         let list_task = cx.background_spawn(async move {
             db.ensure_session_identity().await?;
-            db.list().context("Failed to fetch sidebar metadata")
+            Ok::<_, anyhow::Error>((
+                db.list().context("Failed to fetch sidebar metadata")?,
+                db.list_aliases()?,
+            ))
         });
 
         let reload_task = cx
             .spawn(async move |this, cx| {
-                let Some(rows) = list_task.await.log_err() else {
+                let Some((rows, aliases)) = list_task.await.log_err() else {
                     return;
                 };
 
@@ -743,10 +745,13 @@ impl ThreadMetadataStore {
                     this.threads_by_paths.clear();
                     this.threads_by_main_paths.clear();
                     this.threads_by_session.clear();
+                    this.merged_thread_ids.extend(aliases);
 
                     for row in rows {
                         this.cache_thread_metadata(row);
                     }
+
+                    this.remap_live_views(cx);
 
                     cx.notify();
                 })
@@ -819,6 +824,17 @@ impl ThreadMetadataStore {
     }
 
     fn save_internal_with_kind(&mut self, metadata: ThreadMetadata, imported: bool) {
+        let original = self
+            .merged_thread_ids
+            .contains_key(&metadata.thread_id)
+            .then(|| metadata.clone());
+        if self
+            .merged_thread_ids
+            .get(&metadata.thread_id)
+            .is_some_and(|canonical| !self.threads.contains_key(canonical))
+        {
+            return;
+        }
         let mut metadata = if let Some(canonical) = self.merged_thread_ids.get(&metadata.thread_id)
             && let Some(existing) = self.threads.get(canonical)
         {
@@ -866,6 +882,7 @@ impl ThreadMetadataStore {
         }
 
         self.cache_thread_metadata(metadata.clone());
+        let metadata = original.unwrap_or(metadata);
         let operation = if imported {
             DbOperation::Import(metadata)
         } else {
@@ -914,12 +931,22 @@ impl ThreadMetadataStore {
             return;
         }
         if old != canonical_id {
+            for target in self.merged_thread_ids.values_mut() {
+                if *target == old {
+                    *target = canonical_id;
+                }
+            }
             self.merged_thread_ids.insert(old, canonical_id);
         }
         let old_metadata = self.threads.remove(&old);
         let metadata = if old == canonical_id {
             if let Some(mut local) = old_metadata {
                 local.merge_session_state(&canonical);
+                if imported {
+                    local.title_override = canonical.title_override.clone();
+                    local.interacted_at = canonical.interacted_at;
+                    local.archived = canonical.archived;
+                }
                 local
             } else {
                 canonical
@@ -941,6 +968,23 @@ impl ThreadMetadataStore {
         let rows = self.threads.values().cloned().collect::<Vec<_>>();
         for row in rows {
             self.cache_thread_metadata(row);
+        }
+    }
+
+    fn remap_live_views(&mut self, cx: &mut Context<Self>) {
+        for view in self
+            .conversation_views
+            .values()
+            .filter_map(|view| view.upgrade())
+        {
+            let current = view.read(cx).thread_id;
+            let canonical = self.resolve_thread_id(current);
+            if current != canonical {
+                view.update(cx, |view, cx| {
+                    view.thread_id = canonical;
+                    cx.notify();
+                });
+            }
         }
     }
 
@@ -1377,6 +1421,7 @@ impl ThreadMetadataStore {
                     weak_store
                         .update(cx, |store, _cx| {
                             store.conversation_subscriptions.remove(&entity_id);
+                            store.conversation_views.remove(&entity_id);
                         })
                         .ok();
                 }
@@ -1388,6 +1433,8 @@ impl ThreadMetadataStore {
                     let subscription = cx.subscribe(&view_entity, Self::handle_conversation_event);
                     this.conversation_subscriptions
                         .insert(entity_id, subscription);
+                    this.conversation_views
+                        .insert(entity_id, view_entity.downgrade());
                 })
                 .ok();
         })
@@ -1402,25 +1449,34 @@ impl ThreadMetadataStore {
                     while let Ok(update) = rx.try_recv() {
                         updates.push(update);
                     }
-                    let updates = Self::dedup_db_operations(updates);
                     for operation in updates {
                         match operation {
                             DbOperation::Upsert(metadata) => {
                                 let old = metadata.thread_id;
-                                if let Some(canonical) = db.save(metadata).await.log_err() {
+                                if let Some(result) = db.save(metadata).await.log_err() {
                                     this.update(cx, |this, cx| {
-                                        this.reconcile_merged_thread(old, canonical, false);
-                                        cx.notify();
+                                        if let Some(canonical) = result {
+                                            this.reconcile_merged_thread(old, canonical, false);
+                                            this.remap_live_views(cx);
+                                            cx.notify();
+                                        } else {
+                                            let _ = this.reload(cx);
+                                        }
                                     })
                                     .log_err();
                                 }
                             }
                             DbOperation::Import(metadata) => {
                                 let old = metadata.thread_id;
-                                if let Some(canonical) = db.save_import(metadata).await.log_err() {
+                                if let Some(result) = db.save_import(metadata).await.log_err() {
                                     this.update(cx, |this, cx| {
-                                        this.reconcile_merged_thread(old, canonical, true);
-                                        cx.notify();
+                                        if let Some(canonical) = result {
+                                            this.reconcile_merged_thread(old, canonical, true);
+                                            this.remap_live_views(cx);
+                                            cx.notify();
+                                        } else {
+                                            let _ = this.reload(cx);
+                                        }
                                     })
                                     .log_err();
                                 }
@@ -1443,6 +1499,7 @@ impl ThreadMetadataStore {
             merged_thread_ids: HashMap::default(),
             reload_task: None,
             conversation_subscriptions: HashMap::default(),
+            conversation_views: HashMap::default(),
             times_from_agent: HashSet::default(),
             pending_thread_ops_tx: tx,
             in_flight_archives: HashMap::default(),
@@ -1450,17 +1507,6 @@ impl ThreadMetadataStore {
         };
         let _ = this.reload(cx);
         this
-    }
-
-    fn dedup_db_operations(operations: Vec<DbOperation>) -> Vec<DbOperation> {
-        let mut ops = HashMap::default();
-        for operation in operations.into_iter().rev() {
-            if ops.contains_key(&operation.id()) {
-                continue;
-            }
-            ops.insert(operation.id(), operation);
-        }
-        ops.into_values().collect()
     }
 
     fn handle_conversation_event(
@@ -1575,7 +1621,7 @@ pub enum ThreadMetadataStoreEvent {
 
 impl gpui::EventEmitter<ThreadMetadataStoreEvent> for ThreadMetadataStore {}
 
-struct ThreadMetadataDb(ThreadSafeConnection);
+pub(crate) struct ThreadMetadataDb(ThreadSafeConnection);
 
 impl Domain for ThreadMetadataDb {
     const NAME: &str = stringify!(ThreadMetadataDb);
@@ -1686,12 +1732,31 @@ impl Domain for ThreadMetadataDb {
                 PRIMARY KEY (thread_id, metadata)
             ) STRICT;
         ),
+        sql!(
+            CREATE TABLE IF NOT EXISTS sidebar_thread_tombstones(
+                thread_id BLOB PRIMARY KEY
+            ) STRICT;
+        ),
     ];
 }
 
 db::static_connection!(ThreadMetadataDb, []);
 
 impl ThreadMetadataDb {
+    pub(crate) fn alias_on_connection(
+        conn: &db::sqlez::connection::Connection,
+        thread_id: ThreadId,
+    ) -> anyhow::Result<Option<ThreadId>> {
+        conn.select_row_bound::<ThreadId, ThreadId>(
+            "SELECT canonical_thread_id FROM sidebar_thread_aliases WHERE old_thread_id = ?1",
+        )?(thread_id)
+    }
+
+    fn list_aliases(&self) -> anyhow::Result<Vec<(ThreadId, ThreadId)>> {
+        self.select::<(ThreadId, ThreadId)>(
+            "SELECT old_thread_id, canonical_thread_id FROM sidebar_thread_aliases",
+        )?()
+    }
     async fn ensure_session_identity(&self) -> anyhow::Result<()> {
         self.write(|conn| {
             conn.with_savepoint("session_identity_migration", || {
@@ -1751,13 +1816,13 @@ impl ThreadMetadataDb {
     /// Drafts are persisted with `session_id = None`. They get a real
     /// session_id on promotion (when the first message is sent) and
     /// then flow through this same upsert path.
-    pub async fn save(&self, row: ThreadMetadata) -> anyhow::Result<ThreadMetadata> {
+    pub async fn save(&self, row: ThreadMetadata) -> anyhow::Result<Option<ThreadMetadata>> {
         self.ensure_session_identity().await?;
         self.write(move |conn| Self::save_on_connection(conn, row, false))
             .await
     }
 
-    async fn save_import(&self, row: ThreadMetadata) -> anyhow::Result<ThreadMetadata> {
+    async fn save_import(&self, row: ThreadMetadata) -> anyhow::Result<Option<ThreadMetadata>> {
         self.ensure_session_identity().await?;
         self.write(move |conn| Self::save_on_connection(conn, row, true))
             .await
@@ -1767,7 +1832,7 @@ impl ThreadMetadataDb {
         conn: &db::sqlez::connection::Connection,
         row: ThreadMetadata,
         imported: bool,
-    ) -> anyhow::Result<ThreadMetadata> {
+    ) -> anyhow::Result<Option<ThreadMetadata>> {
         conn.with_savepoint("save_thread_metadata", || {
             Self::save_on_connection_locked(conn, row, imported)
         })
@@ -1777,9 +1842,17 @@ impl ThreadMetadataDb {
         conn: &db::sqlez::connection::Connection,
         row: ThreadMetadata,
         imported: bool,
-    ) -> anyhow::Result<ThreadMetadata> {
+    ) -> anyhow::Result<Option<ThreadMetadata>> {
         conn.exec("UPDATE sidebar_threads SET thread_id = thread_id WHERE 0")?()?;
         let mut row = row;
+        let deleted = conn.select_row_bound::<ThreadId, i64>(
+            "SELECT COUNT(*) FROM sidebar_thread_tombstones WHERE thread_id = ?1",
+        )?(row.thread_id)?
+        .unwrap_or(0)
+            != 0;
+        if deleted {
+            return Ok(None);
+        }
         if row.session_id.is_none() {
             if let Some(existing) = conn.select::<ThreadMetadata>(Self::LIST_QUERY)?()?
                 .into_iter()
@@ -1792,9 +1865,17 @@ impl ThreadMetadataDb {
                 }
             }
         }
-        let alias = conn.select_row_bound::<ThreadId, ThreadId>(
-            "SELECT canonical_thread_id FROM sidebar_thread_aliases WHERE old_thread_id = ?1",
-        )?(row.thread_id)?;
+        let alias = Self::alias_on_connection(conn, row.thread_id)?;
+        if let Some(canonical) = alias {
+            let exists = conn.select_row_bound::<ThreadId, i64>(
+                "SELECT COUNT(*) FROM sidebar_threads WHERE thread_id = ?1",
+            )?(canonical)?
+            .unwrap_or(0)
+                != 0;
+            if !exists {
+                return Ok(None);
+            }
+        }
         if row.session_id.is_some() || alias.is_some() {
             let rows = conn.select::<ThreadMetadata>(Self::LIST_QUERY)?()?;
             let persisted = rows
@@ -1802,21 +1883,37 @@ impl ThreadMetadataDb {
                 .find(|existing| existing.thread_id == row.thread_id);
             let owner = rows.iter().find(|existing| {
                 (imported || existing.thread_id != row.thread_id)
-                    && (alias == Some(existing.thread_id)
-                        || (row.session_id.is_some()
+                    && (if let Some(canonical) = alias {
+                        existing.thread_id == canonical
+                    } else {
+                        row.session_id.is_some()
                             && existing.session_id == row.session_id
                             && existing.agent_id == row.agent_id
                             && existing.remote_connection.as_ref().map(|remote| {
                                 remote::remote_connection_identity(remote).persistence_key()
                             }) == row.remote_connection.as_ref().map(|remote| {
                                 remote::remote_connection_identity(remote).persistence_key()
-                            })))
+                            })
+                    })
             });
             if let Some(mut owner) = owner.cloned() {
-                if let Some(persisted) = persisted {
-                    owner.merge_session_state(persisted);
+                if imported {
+                    if owner.thread_id != row.thread_id {
+                        if let Some(persisted) = persisted {
+                            owner.merge_session_state(persisted);
+                        }
+                        for (main, folder) in row.worktree_paths.ordered_pairs() {
+                            owner.worktree_paths.add_path(main, folder);
+                        }
+                    }
+                    owner.title = row.title.clone();
+                    owner.updated_at = row.updated_at;
+                } else {
+                    if let Some(persisted) = persisted {
+                        owner.merge_session_state(persisted);
+                    }
+                    owner.merge_session_state(&row);
                 }
-                owner.merge_session_state(&row);
                 if owner.thread_id != row.thread_id {
                     // Conflicting user fields cannot all fit in the canonical row.
                     conn.exec_bound::<ThreadId>(
@@ -1968,16 +2065,22 @@ impl ThreadMetadataDb {
         i = stmt.bind(&title_override, i)?;
         stmt.bind(&session_remote_key, i)?;
         stmt.exec()?;
-        Ok(row)
+        Ok(Some(row))
     }
 
     /// Delete metadata for a single thread.
     pub async fn delete(&self, thread_id: ThreadId) -> anyhow::Result<()> {
         self.write(move |conn| {
-            let mut stmt =
-                Statement::prepare(conn, "DELETE FROM sidebar_threads WHERE thread_id = ?")?;
-            stmt.bind(&thread_id, 1)?;
-            stmt.exec()
+            conn.with_savepoint("delete_thread_metadata", || {
+                conn.exec_bound::<(ThreadId, ThreadId)>(
+                    "INSERT OR IGNORE INTO sidebar_thread_tombstones(thread_id) \
+                     SELECT ?1 WHERE EXISTS (SELECT 1 FROM sidebar_thread_aliases WHERE canonical_thread_id = ?2)",
+                )?((thread_id, thread_id))?;
+                let mut stmt =
+                    Statement::prepare(conn, "DELETE FROM sidebar_threads WHERE thread_id = ?")?;
+                stmt.bind(&thread_id, 1)?;
+                stmt.exec()
+            })
         })
         .await
     }
@@ -2332,6 +2435,23 @@ mod tests {
     }
 
     #[test]
+    fn test_merged_archive_requires_every_row_archived() {
+        for (left, right, expected) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let mut owner = make_metadata("s", "owner", Utc::now(), PathList::default());
+            let mut duplicate = make_metadata("s", "other", Utc::now(), PathList::default());
+            owner.archived = left;
+            duplicate.archived = right;
+            owner.merge_session_state(&duplicate);
+            assert_eq!(owner.archived, expected);
+        }
+    }
+
+    #[test]
     fn test_import_thread_id_is_scoped_and_unambiguous() {
         let id = ThreadId::for_import("agent", None, "session");
         assert_eq!(id, ThreadId::for_import("agent", None, "session"));
@@ -2360,6 +2480,54 @@ mod tests {
         metadata.title_override = None;
         assert_eq!(metadata.title().as_deref(), Some("Agent Generated Title"));
         assert_eq!(metadata.display_title().as_ref(), "Agent Generated Title");
+    }
+
+    #[gpui::test]
+    async fn test_database_queue_keeps_fifo_order_across_thread_ids(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let first = make_metadata("session", "first", Utc::now(), PathList::default());
+        let second = make_metadata("session", "second", Utc::now(), PathList::default());
+        let first_id = first.thread_id;
+        let second_id = second.thread_id;
+        store.update(cx, |store, cx| {
+            store.save(first, cx);
+            store.delete(first_id, cx);
+            store.save(second, cx);
+        });
+        cx.run_until_parked();
+        let rows = db.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].thread_id, second_id);
+        assert!(db.list_aliases().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_alias_save_does_not_resurrect_deleted_canonical(cx: &mut TestAppContext) {
+        init_test(cx);
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_ALIAS_DELETED",
+        )));
+        let owner = make_metadata("same", "owner", Utc::now(), PathList::default());
+        let duplicate = make_metadata("same", "duplicate", Utc::now(), PathList::default());
+        let old_id = duplicate.thread_id;
+        let canonical_id = owner.thread_id;
+        db.save(owner.clone()).await.unwrap();
+        db.save(duplicate.clone()).await.unwrap();
+        let store = cx.update(|cx| cx.new(|cx| ThreadMetadataStore::new(db.clone(), cx)));
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.entry(old_id).unwrap().thread_id, canonical_id);
+            assert_eq!(store.resolve_thread_id(old_id), canonical_id);
+        });
+        db.delete(canonical_id).await.unwrap();
+        store.update(cx, |store, cx| store.save(duplicate.clone(), cx));
+        cx.run_until_parked();
+        assert!(db.save(duplicate).await.unwrap().is_none());
+        assert!(db.save(owner).await.unwrap().is_none());
+        assert!(db.list().unwrap().is_empty());
+        assert!(store.read_with(cx, |store, _| store.entry(old_id).is_none()));
     }
 
     #[gpui::test]
@@ -2508,7 +2676,8 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(db.list().unwrap().len(), 1);
         second.read_with(cx, |store, _| {
-            assert!(store.entry(duplicate_id).is_none());
+            assert!(!store.threads.contains_key(&duplicate_id));
+            assert_eq!(store.entry(duplicate_id).unwrap().thread_id, original_id);
             assert!(store.entry(original_id).is_some());
         });
     }
@@ -2588,7 +2757,7 @@ mod tests {
             "SELECT DISTINCT json_extract(metadata, '$.title_override') FROM sidebar_thread_merge_backups WHERE thread_id = ?1",
         ).unwrap()(first).unwrap();
         assert_eq!(backed_up_title.as_deref(), Some("User title"));
-        assert!(rows[0].archived);
+        assert!(!rows[0].archived);
         assert_eq!(rows[0].folder_paths().paths().len(), 2);
         let links = db
             .select_row_bound::<ThreadId, i64>(
@@ -2625,6 +2794,25 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_import_with_stale_duplicate_id_keeps_archived_user_state(
+        _cx: &mut TestAppContext,
+    ) {
+        let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
+            "THREAD_METADATA_STALE_IMPORT_ARCHIVE",
+        )));
+        let mut owner = make_metadata("session", "owner", Utc::now(), PathList::default());
+        owner.archived = true;
+        owner.title_override = Some("User title".into());
+        db.save(owner).await.unwrap();
+        let duplicate = make_metadata("session", "agent", Utc::now(), PathList::default());
+        db.save_import(duplicate).await.unwrap();
+        let rows = db.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].archived);
+        assert_eq!(rows[0].title_override.as_deref(), Some("User title"));
+    }
+
+    #[gpui::test]
     async fn test_database_merges_duplicate_session_user_state(_cx: &mut TestAppContext) {
         let db = ThreadMetadataDb(gpui::block_on(db::open_test_db::<ThreadMetadataDb>(
             "THREAD_METADATA_DB_MERGE_SESSION",
@@ -2648,7 +2836,7 @@ mod tests {
         assert_eq!(rows[0].thread_id, original_id);
         assert_eq!(rows[0].title_override, original.title_override);
         assert_eq!(rows[0].interacted_at, original.interacted_at);
-        assert!(rows[0].archived);
+        assert!(!rows[0].archived);
         let other_title = db.select_row_bound::<ThreadId, String>(
             "SELECT DISTINCT json_extract(metadata, '$.title_override') FROM sidebar_thread_merge_backups WHERE thread_id = ?1 AND json_extract(metadata, '$.title_override') IS NOT NULL",
         ).unwrap()(duplicate_id).unwrap();
@@ -3706,57 +3894,6 @@ mod tests {
         );
         assert_eq!(list[0].session_id.as_ref().unwrap(), &regular_session_id);
         assert_eq!(list[0].display_title(), "Regular Thread");
-    }
-
-    #[test]
-    fn test_dedup_db_operations_keeps_latest_operation_for_session() {
-        let now = Utc::now();
-
-        let meta = make_metadata("session-1", "First Thread", now, PathList::default());
-        let thread_id = meta.thread_id;
-        let operations = vec![DbOperation::Upsert(meta), DbOperation::Delete(thread_id)];
-
-        let deduped = ThreadMetadataStore::dedup_db_operations(operations);
-
-        assert_eq!(deduped.len(), 1);
-        assert_eq!(deduped[0], DbOperation::Delete(thread_id));
-    }
-
-    #[test]
-    fn test_dedup_db_operations_keeps_latest_insert_for_same_session() {
-        let now = Utc::now();
-        let later = now + chrono::Duration::seconds(1);
-
-        let old_metadata = make_metadata("session-1", "Old Title", now, PathList::default());
-        let shared_thread_id = old_metadata.thread_id;
-        let new_metadata = ThreadMetadata {
-            thread_id: shared_thread_id,
-            ..make_metadata("session-1", "New Title", later, PathList::default())
-        };
-
-        let deduped = ThreadMetadataStore::dedup_db_operations(vec![
-            DbOperation::Upsert(old_metadata),
-            DbOperation::Upsert(new_metadata.clone()),
-        ]);
-
-        assert_eq!(deduped.len(), 1);
-        assert_eq!(deduped[0], DbOperation::Upsert(new_metadata));
-    }
-
-    #[test]
-    fn test_dedup_db_operations_preserves_distinct_sessions() {
-        let now = Utc::now();
-
-        let metadata1 = make_metadata("session-1", "First Thread", now, PathList::default());
-        let metadata2 = make_metadata("session-2", "Second Thread", now, PathList::default());
-        let deduped = ThreadMetadataStore::dedup_db_operations(vec![
-            DbOperation::Upsert(metadata1.clone()),
-            DbOperation::Upsert(metadata2.clone()),
-        ]);
-
-        assert_eq!(deduped.len(), 2);
-        assert!(deduped.contains(&DbOperation::Upsert(metadata1)));
-        assert!(deduped.contains(&DbOperation::Upsert(metadata2)));
     }
 
     #[gpui::test]

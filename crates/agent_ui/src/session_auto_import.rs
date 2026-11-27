@@ -906,11 +906,7 @@ impl SessionAutoImport {
                 store.set_time_from_agent(thread_id, from_agent);
             }
             for metadata in plan.save {
-                if store.entry(metadata.thread_id).is_some() {
-                    store.save(metadata, cx);
-                } else {
-                    store.save_import(metadata, cx);
-                }
+                store.save_import(metadata, cx);
             }
         });
         for (thread_id, archived) in plan.archive {
@@ -1958,6 +1954,35 @@ mod tests {
     ) {
         cx.update(|cx| ThreadMetadataStore::global(cx).update(cx, f));
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_refresh_preserves_newer_persisted_user_state(cx: &mut TestAppContext) {
+        let auto_import = init_test(cx);
+        let list = FakeSessionList::new(true, vec![session("s1", "First", "/project", 1)]);
+        watch(&auto_import, &list, cx);
+        let mut persisted = thread("s1", cx).expect("imported session");
+        persisted.title_override = Some("User title".into());
+        persisted.interacted_at = Some(timestamp(10));
+        let db = cx.read(|cx| ThreadMetadataStore::global(cx).read(cx).db.clone());
+        db.save(persisted).await.unwrap();
+        *list.sessions.borrow_mut() = vec![session("s1", "Agent title", "/project", 5)];
+        list.send(SessionListUpdate::Refresh);
+        list.refresh(cx);
+        let stored = db.list().unwrap().pop().unwrap();
+        assert_eq!(stored.title_override.as_deref(), Some("User title"));
+        assert_eq!(stored.interacted_at, Some(timestamp(10)));
+        let cached = thread("s1", cx).unwrap();
+        assert_eq!(cached.title_override.as_deref(), Some("User title"));
+        assert_eq!(cached.interacted_at, Some(timestamp(10)));
+        let mut cleared = stored;
+        cleared.title_override = None;
+        db.save(cleared).await.unwrap();
+        *list.sessions.borrow_mut() = vec![session("s1", "Another agent title", "/project", 6)];
+        list.send(SessionListUpdate::Refresh);
+        list.refresh(cx);
+        assert!(db.list().unwrap()[0].title_override.is_none());
+        assert!(thread("s1", cx).unwrap().title_override.is_none());
     }
 
     #[gpui::test]
