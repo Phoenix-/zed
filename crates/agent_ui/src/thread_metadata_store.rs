@@ -871,7 +871,6 @@ impl ThreadMetadataStore {
     }
 
     fn save_internal_with_kind(&mut self, metadata: ThreadMetadata, imported: bool) {
-        self.ephemeral_drafts.remove(&metadata.thread_id);
         let mut original = self
             .merged_thread_ids
             .contains_key(&metadata.thread_id)
@@ -936,6 +935,17 @@ impl ThreadMetadataStore {
 
         self.cache_thread_metadata(metadata.clone());
         let metadata = original.unwrap_or(metadata);
+        self.enqueue_metadata(metadata, imported);
+    }
+
+    fn enqueue_metadata(&mut self, metadata: ThreadMetadata, imported: bool) {
+        let id = self.resolve_thread_id(metadata.thread_id);
+        if self.ephemeral_drafts.contains(&id) {
+            if metadata.session_id.is_none() {
+                return;
+            }
+            self.ephemeral_drafts.remove(&id);
+        }
         let operation = if imported {
             DbOperation::Import(metadata)
         } else {
@@ -1312,9 +1322,8 @@ impl ThreadMetadataStore {
                     .or_default()
                     .insert(*thread_id);
 
-                self.pending_thread_ops_tx
-                    .try_send(DbOperation::Upsert(thread.clone()))
-                    .log_err();
+                let metadata = thread.clone();
+                self.enqueue_metadata(metadata, false);
             }
         }
 
@@ -1710,14 +1719,13 @@ impl ThreadMetadataStore {
             return;
         }
         let is_draft = thread_ref.is_draft_thread();
-        let empty_ephemeral = is_draft
-            && view.is_ephemeral_draft
-            && !view.draft_has_content(cx)
-            && !crate::draft_prompt_store::resolved_draft_has_user_content(
+        let has_content = view.draft_has_content(cx)
+            || crate::draft_prompt_store::resolved_draft_has_user_content(
                 self.resolve_thread_id(thread_id),
                 &crate::thread_worktree_archive::all_open_workspaces(cx),
                 cx,
             );
+        let empty_ephemeral = is_draft && view.is_ephemeral_draft && !has_content;
         let existing_thread = self.entry(thread_id);
 
         // Draft session IDs may change on reload, so let's not save them until they're valid
@@ -1807,6 +1815,9 @@ impl ThreadMetadataStore {
                 .log_err();
             cx.notify();
         } else {
+            if !is_draft || has_content {
+                self.ephemeral_drafts.remove(&thread_id);
+            }
             self.save(metadata, cx);
         }
     }
@@ -2896,6 +2907,88 @@ mod tests {
             assert!(store.entry(prompted.thread_id).is_some());
             assert!(store.entry(promoted.thread_id).is_some());
         });
+    }
+
+    #[gpui::test]
+    async fn test_ephemeral_metadata_changes_do_not_persist(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({ "file.txt": "" }))
+            .await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(&mut vcx, |workspace, window, cx| {
+            let panel = cx.new(|cx| crate::AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        crate::test_support::open_draft_with_connection(
+            &panel,
+            StubAgentConnection::new(),
+            &mut vcx,
+        );
+        let id = crate::test_support::active_thread_id(&panel, &vcx);
+        let store = vcx.update(|_, cx| ThreadMetadataStore::global(cx));
+        let db = store.read_with(&vcx, |store, _| store.db.clone());
+        let check = |vcx: &mut VisualTestContext| {
+            vcx.run_until_parked();
+            assert!(db.list().unwrap().iter().all(|row| row.thread_id != id));
+            let before = store
+                .read_with(vcx, |store, _| store.entry(id).cloned())
+                .unwrap();
+            store.update(vcx, |store, cx| {
+                assert!(store.entry(id).is_some());
+                assert!(store.ephemeral_drafts.contains(&id));
+                let _ = store.reload(cx);
+            });
+            vcx.run_until_parked();
+            assert!(store.read_with(vcx, |store, _| store.entry(id).is_some()
+                && store.ephemeral_drafts.contains(&id)));
+            assert_eq!(
+                store.read_with(vcx, |store, _| store.entry(id).cloned()),
+                Some(before)
+            );
+            assert!(db.list().unwrap().iter().all(|row| row.thread_id != id));
+        };
+        check(&mut vcx);
+        let paths = PathList::new(&[Path::new("/working")]);
+        store.update(&mut vcx, |store, cx| {
+            store.update_working_directories(id, paths, cx)
+        });
+        check(&mut vcx);
+        let paths = WorktreePaths::from_folder_paths(&PathList::new(&[Path::new("/worktree")]));
+        store.update(&mut vcx, |store, cx| {
+            store.update_worktree_paths(&[id], paths, cx)
+        });
+        check(&mut vcx);
+        store.update(&mut vcx, |store, cx| {
+            store.mutate_thread_paths(
+                &[id],
+                |paths| paths.add_path(Path::new("/main"), Path::new("/linked")),
+                cx,
+            )
+        });
+        check(&mut vcx);
+        store.update(&mut vcx, |store, cx| store.archive(id, None, cx));
+        check(&mut vcx);
+        store.update(&mut vcx, |store, cx| {
+            store.set_title_override(id, "User title".into(), cx)
+        });
+        check(&mut vcx);
+        store.update(&mut vcx, |store, cx| store.unarchive(id, cx));
+        check(&mut vcx);
+        crate::test_support::type_draft_prompt(&panel, "content", &mut vcx);
+        vcx.run_until_parked();
+        vcx.executor()
+            .advance_clock(crate::conversation_view::DRAFT_PROMPT_PERSIST_DEBOUNCE * 2);
+        vcx.run_until_parked();
+        assert!(db.list().unwrap().iter().any(|row| row.thread_id == id));
+        assert!(!store.read_with(&vcx, |store, _| store.ephemeral_drafts.contains(&id)));
     }
 
     #[gpui::test]
