@@ -1277,7 +1277,16 @@ impl ConversationView {
                     .as_ref()
                     .and_then(|id| {
                         let store = ThreadMetadataStore::try_global(cx)?;
-                        let entry = store.read(cx).entry_by_session(id)?;
+                        let remote = self.project.read(cx).remote_connection_options(cx);
+                        let source = crate::session_auto_import::SessionSource::new(
+                            self.connection_key.id(),
+                            remote.as_ref(),
+                        );
+                        let entry = store.read(cx).entries().find(|entry| {
+                            entry.session_id.as_ref() == Some(id)
+                                && crate::session_auto_import::SessionSource::of_thread(entry)
+                                    == source
+                        })?;
                         Some((Some(entry.folder_paths().clone()), entry.title()))
                     })
                     .unwrap_or((None, None));

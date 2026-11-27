@@ -1204,8 +1204,22 @@ impl AgentPanel {
                     }
                     let conversation_view = self.active_conversation_view()?;
                     let session_id = conversation_view.read(cx).root_session_id.clone()?;
-                    let metadata = ThreadMetadataStore::try_global(cx)
-                        .and_then(|store| store.read(cx).entry_by_session(&session_id).cloned());
+                    let remote = self.project.read(cx).remote_connection_options(cx);
+                    let source = crate::session_auto_import::SessionSource::new(
+                        active_thread_agent.id(),
+                        remote.as_ref(),
+                    );
+                    let metadata = ThreadMetadataStore::try_global(cx).and_then(|store| {
+                        store
+                            .read(cx)
+                            .entries()
+                            .find(|entry| {
+                                entry.session_id.as_ref() == Some(&session_id)
+                                    && crate::session_auto_import::SessionSource::of_thread(entry)
+                                        == source
+                            })
+                            .cloned()
+                    });
                     Some(SerializedActiveThread {
                         session_id: Some(session_id.0.to_string()),
                         thread_id: active_thread_id,
@@ -1335,15 +1349,32 @@ impl AgentPanel {
                     }) {
                         Ok(Some((store, reload_task))) => {
                             reload_task.await;
+                            let (remote, is_via_collab) = workspace.read_with(cx, |workspace, cx| {
+                                let project = workspace.project();
+                                let project = project.read(cx);
+                                (project.remote_connection_options(cx), project.is_via_collab())
+                            })?;
+                            let source = crate::session_auto_import::SessionSource::new(
+                                info.agent_type.id(), remote.as_ref(),
+                            );
                             let thread_id = store.read_with(cx, |store, _cx| {
+                                if is_via_collab && !info.agent_type.is_native() {
+                                    return None;
+                                }
                                 if info.thread_id.is_some_and(|id| {
                                     store.resolve_thread_id(id) != id && store.entry(id).is_none()
                                 }) {
                                     return None;
                                 }
-                                let primary = info.thread_id.and_then(|tid| store.entry(tid));
+                                let primary = info.thread_id.and_then(|tid| store.entry(tid))
+                                    .filter(|entry| crate::session_auto_import::SessionSource::of_thread(entry) == source
+                                        && info.session_id.as_ref().is_none_or(|session|
+                                            entry.session_id.as_ref().is_some_and(|id| id.0.as_ref() == session.as_str())));
                                 let fallback = info.session_id.as_ref().and_then(|sid| {
-                                    store.entry_by_session(&acp_v2::SessionId::new(sid.clone()))
+                                    store.entries().find(|entry| {
+                                        entry.session_id.as_ref().is_some_and(|id| id.0.as_ref() == sid.as_str())
+                                            && crate::session_auto_import::SessionSource::of_thread(entry) == source
+                                    })
                                 });
                                 primary
                                     .or(fallback)
@@ -1408,9 +1439,12 @@ impl AgentPanel {
                     // backend; otherwise fall back to the serialized
                     // selection, then the global last-used agent.
                     // Keep a session's agent so users can resume it after reinstalling the agent.
-                    let restored_thread_agent = thread_to_restore.as_ref().and_then(|(info, _)| {
+                    let restored_thread_agent = thread_to_restore.as_ref().and_then(|(info, thread_id)| {
                         let agent = clamp(info.agent_type.clone());
-                        (info.session_id.is_some() || panel.should_restore_agent(&agent, cx))
+                        let bound = ThreadMetadataStore::try_global(cx)
+                            .and_then(|store| store.read(cx).entry(*thread_id).map(|entry| !entry.is_draft()))
+                            .unwrap_or(false);
+                        (bound || info.session_id.is_some() || panel.should_restore_agent(&agent, cx))
                             .then_some(agent)
                     });
                     let initial_agent = restored_thread_agent.or_else(|| {
@@ -1874,6 +1908,18 @@ impl AgentPanel {
             return;
         }
 
+        let store = ThreadMetadataStore::try_global(cx);
+        let thread_id = store
+            .as_ref()
+            .map(|store| store.read(cx).resolve_thread_id(thread_id))
+            .unwrap_or(thread_id);
+        let metadata = store.and_then(|store| store.read(cx).entry(thread_id).cloned());
+        let remote = self.project.read(cx).remote_connection_options(cx);
+        if metadata.as_ref().is_some_and(|entry| {
+            !crate::session_auto_import::SessionSource::of_thread(entry).is_on_host(remote.as_ref())
+        }) {
+            return;
+        }
         let active_matching = match &self.base_view {
             BaseView::AgentThread { conversation_view }
                 if conversation_view.read(cx).thread_id == thread_id =>
@@ -1883,17 +1929,60 @@ impl AgentPanel {
             _ => None,
         };
         if let Some(conversation_view) = active_matching {
+            if metadata.as_ref().is_some_and(|entry| !entry.is_draft())
+                || conversation_view.read(cx).opened_from_session
+            {
+                return;
+            }
             self.observe_draft_editor(&conversation_view, cx);
             self.draft_thread = Some(conversation_view);
             return;
         }
-
-        let Some(metadata) = ThreadMetadataStore::try_global(cx)
-            .and_then(|store| store.read(cx).entry(thread_id).cloned())
-            .filter(|m| m.is_draft())
-        else {
+        let Some(metadata) = metadata else {
             return;
         };
+        let thread_id = metadata.thread_id;
+
+        if !metadata.is_draft() {
+            let active = self.active_thread_id(cx) == Some(thread_id);
+            let retained = self
+                .retained_threads
+                .values()
+                .any(|view| view.read(cx).thread_id == thread_id);
+            if !active && !retained {
+                let agent = Agent::from(metadata.agent_id.clone());
+                if self.project.read(cx).is_via_collab() && !agent.is_native() {
+                    return;
+                }
+                if matches!(self.base_view, BaseView::Uninitialized) {
+                    self.load_agent_thread(
+                        agent,
+                        thread_id,
+                        Some(metadata.folder_paths().clone()),
+                        metadata.title(),
+                        false,
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    );
+                } else {
+                    let thread = self.create_agent_thread_with_server(
+                        agent,
+                        None,
+                        Some(thread_id),
+                        Some(metadata.folder_paths().clone()),
+                        metadata.title(),
+                        None,
+                        None,
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    );
+                    self.insert_retained_thread(thread_id, thread.conversation_view, cx);
+                }
+            }
+            return;
+        }
 
         let agent = if self.project.read(cx).is_via_collab() {
             Agent::NativeAgent
@@ -7490,6 +7579,102 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_restore_session_fallback_is_scoped_to_agent_and_host(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let now = chrono::Utc::now();
+        let local_id = ThreadId::new();
+        let local = crate::thread_metadata_store::ThreadMetadata {
+            thread_id: local_id,
+            session_id: Some(acp_v2::SessionId::new("shared")),
+            agent_id: Agent::Stub.id(),
+            title: Some("local".into()),
+            title_override: None,
+            updated_at: now,
+            created_at: Some(now),
+            interacted_at: None,
+            worktree_paths: project::WorktreePaths::from_folder_paths(&PathList::new(&[
+                Path::new("/project"),
+            ])),
+            remote_connection: None,
+            archived: false,
+        };
+        let mut other_agent = local.clone();
+        other_agent.thread_id = ThreadId::new();
+        other_agent.agent_id = "another-agent".into();
+        let mut other_host = local.clone();
+        other_host.thread_id = ThreadId::new();
+        other_host.remote_connection = Some(remote::RemoteConnectionOptions::Wsl(
+            remote::WslConnectionOptions {
+                distro_name: "another-machine".into(),
+                user: None,
+            },
+        ));
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(local, cx);
+                store.save(other_agent, cx);
+                store.save(other_host, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let store = ThreadMetadataStore::global(cx);
+            assert_ne!(
+                store
+                    .read(cx)
+                    .entry_by_session(&acp_v2::SessionId::new("shared"))
+                    .unwrap()
+                    .thread_id,
+                local_id
+            );
+        });
+        let workspace_id = workspace.read_with(cx, |workspace, _| workspace.database_id().unwrap());
+        let kvp = cx.update(|_, cx| KeyValueStore::global(cx));
+        save_serialized_panel(
+            workspace_id,
+            SerializedAgentPanel {
+                selected_agent: Some(Agent::Stub),
+                last_created_entry_kind: AgentPanelEntryKind::Thread,
+                last_active_thread: Some(SerializedActiveThread {
+                    session_id: Some("shared".into()),
+                    thread_id: None,
+                    agent_type: Agent::Stub,
+                    title: None,
+                    work_dirs: None,
+                }),
+                last_active_terminal_id: None,
+                new_draft_thread_id: None,
+            },
+            kvp,
+        )
+        .await
+        .unwrap();
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let panel = AgentPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
+            Some(local_id)
+        );
+    }
+
+    #[gpui::test]
     async fn test_active_thread_serialize_and_load_round_trip(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
@@ -9085,6 +9270,41 @@ mod tests {
                 !panel.active_thread_is_draft(cx),
                 "restored thread should not be a draft"
             );
+        });
+
+        let kvp = cx.update(|_, cx| KeyValueStore::global(cx));
+        let mut persisted = read_serialized_panel(workspace_id, &kvp).unwrap();
+        let active = persisted.last_active_thread.as_mut().unwrap();
+        active.thread_id = Some(thread_id);
+        active.session_id = Some(promoted_session_id.0.to_string());
+        save_serialized_panel(workspace_id, persisted, kvp)
+            .await
+            .unwrap();
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let with_session = AgentPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            with_session.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
+            Some(canonical_id)
+        );
+
+        let kvp = cx.update(|_, cx| KeyValueStore::global(cx));
+        let mut persisted = read_serialized_panel(workspace_id, &kvp).unwrap();
+        persisted.last_active_thread = None;
+        persisted.new_draft_thread_id = Some(thread_id);
+        save_serialized_panel(workspace_id, persisted, kvp)
+            .await
+            .unwrap();
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let from_draft_slot = AgentPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        from_draft_slot.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_thread_id(cx), Some(canonical_id));
+            assert!(panel.draft_thread.is_none());
         });
     }
 
