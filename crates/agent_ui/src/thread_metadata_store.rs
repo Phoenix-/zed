@@ -1204,6 +1204,12 @@ impl ThreadMetadataStore {
             .log_err();
     }
 
+    pub fn prune_empty_drafts(&mut self, thread_ids: impl IntoIterator<Item = ThreadId>) {
+        for thread_id in thread_ids {
+            self.prune_empty_draft(thread_id, None);
+        }
+    }
+
     fn evict_metadata(&mut self, thread_id: ThreadId) {
         if let Some(thread) = self.threads.get(&thread_id) {
             if let Some(sid) = &thread.session_id
@@ -2215,6 +2221,60 @@ mod tests {
             store.save(promoted.clone(), cx);
             store.finish_prune(&candidate, true, None, cx);
             assert_eq!(store.entry(candidate.thread_id), Some(&promoted));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_prune_empty_drafts_rechecks_stale_bulk_candidates(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let mut empty = make_metadata("empty", "", Utc::now(), PathList::default());
+        empty.session_id = None;
+        let mut prompted = empty.clone();
+        prompted.thread_id = ThreadId::new();
+        let mut promoted = empty.clone();
+        promoted.thread_id = ThreadId::new();
+        store.update(cx, |store, cx| {
+            for row in [&empty, &prompted, &promoted] {
+                store.save(row.clone(), cx);
+            }
+        });
+        cx.run_until_parked();
+        let candidates =
+            store.read_with(cx, |store, _| store.unarchived_draft_ids_matching(|_| true));
+        assert_eq!(candidates.len(), 3);
+
+        let prompt_key = prompted.thread_id.to_key_string();
+        let prompt = serde_json::to_string(&vec![acp::ContentBlock::Text(acp::TextContent::new(
+            "new prompt",
+        ))])
+        .unwrap();
+        db.write({
+            let prompt_key = prompt_key.clone();
+            let prompt = prompt.clone();
+            move |conn| {
+                conn.exec_bound::<(&str, &str)>("INSERT INTO scoped_kv_store(namespace, key, value) VALUES ('agent_draft_prompts', ?1, ?2)")?((&prompt_key, &prompt))
+            }
+        }).await.unwrap();
+        let mut session_row = promoted.clone();
+        session_row.session_id = Some(acp::SessionId::new("promoted"));
+        db.save(session_row.clone()).await.unwrap();
+
+        store.update(cx, |store, _| store.prune_empty_drafts(candidates));
+        cx.run_until_parked();
+        let rows = db.list().unwrap();
+        assert!(!rows.iter().any(|row| row.thread_id == empty.thread_id));
+        assert!(rows.iter().any(|row| row.thread_id == prompted.thread_id));
+        assert!(rows.iter().any(|row| row == &session_row));
+        assert_eq!(
+            db.select_row_bound::<&str, String>("SELECT value FROM scoped_kv_store WHERE namespace = 'agent_draft_prompts' AND key = ?1").unwrap()(&prompt_key).unwrap().as_deref(),
+            Some(prompt.as_str())
+        );
+        store.read_with(cx, |store, _| {
+            assert!(store.entry(empty.thread_id).is_none());
+            assert!(store.entry(prompted.thread_id).is_some());
+            assert!(store.entry(promoted.thread_id).is_some());
         });
     }
 

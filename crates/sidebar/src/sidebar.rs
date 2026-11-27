@@ -5941,8 +5941,8 @@ impl Sidebar {
             return;
         }
 
-        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-            store.delete_all(draft_thread_ids, cx);
+        ThreadMetadataStore::global(cx).update(cx, |store, _| {
+            store.prune_empty_drafts(draft_thread_ids);
         });
     }
 
