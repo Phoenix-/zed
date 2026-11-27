@@ -682,6 +682,19 @@ impl ThreadMetadataStore {
                         this.cache_thread_metadata(row);
                     }
 
+                    if let Some(protected) = crate::agent_panel::protected_draft_ids(cx).log_err() {
+                        let obsolete = this
+                            .entries()
+                            .filter(|thread| thread.session_id.is_none())
+                            .map(|thread| thread.thread_id)
+                            .filter(|id| !protected.contains(id))
+                            .filter(|id| !crate::draft_prompt_store::has_saved_prompt(*id, cx))
+                            .collect::<Vec<_>>();
+                        for id in obsolete {
+                            this.delete_metadata(id, cx);
+                        }
+                    }
+
                     cx.notify();
                 })
                 .ok();
@@ -1153,6 +1166,11 @@ impl ThreadMetadataStore {
     }
 
     pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        self.delete_metadata(thread_id, cx);
+        crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
+    }
+
+    pub(crate) fn delete_metadata(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         if let Some(thread) = self.threads.get(&thread_id) {
             if let Some(sid) = &thread.session_id
                 && self.threads_by_session.get(sid) == Some(&thread_id)
@@ -1187,7 +1205,6 @@ impl ThreadMetadataStore {
         self.pending_thread_ops_tx
             .try_send(DbOperation::Delete(thread_id))
             .log_err();
-        crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
         cx.notify();
     }
 
@@ -1310,6 +1327,20 @@ impl ThreadMetadataStore {
             return;
         }
         let is_draft = thread_ref.is_draft_thread();
+        if is_draft
+            && view.is_ephemeral_draft
+            && !view.draft_has_content(cx)
+            && !crate::draft_prompt_store::draft_has_user_content(
+                thread_id,
+                &crate::thread_worktree_archive::all_open_workspaces(cx),
+                cx,
+            )
+        {
+            if self.entry(thread_id).is_some() {
+                self.delete_metadata(thread_id, cx);
+            }
+            return;
+        }
         let existing_thread = self.entry(thread_id);
 
         // Draft session IDs may change on reload, so let's not save them until they're valid
@@ -1928,6 +1959,50 @@ mod tests {
             language_model::LanguageModelRegistry::test(cx);
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_startup_cleanup_preserves_saved_and_current_drafts(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let mut ghost = make_metadata("ghost", "Real title", Utc::now(), PathList::default());
+        ghost.session_id = None;
+        let mut saved = ghost.clone();
+        saved.thread_id = ThreadId::new();
+        let mut current = ghost.clone();
+        current.thread_id = ThreadId::new();
+        let session = make_metadata("real", "Real title", Utc::now(), PathList::default());
+        for row in [&ghost, &saved, &current, &session] {
+            db.save(row.clone()).await.unwrap();
+        }
+        let prompt = vec![acp::ContentBlock::Text(acp::TextContent::new("draft"))];
+        cx.update(|cx| crate::draft_prompt_store::write(saved.thread_id, &prompt, cx))
+            .await
+            .unwrap();
+        let kvp = cx.update(|cx| KeyValueStore::global(cx));
+        kvp.scoped("agent_panel")
+            .write(
+                "cleanup-test".into(),
+                serde_json::json!({"selected_agent": null, "new_draft_thread_id": current.thread_id}).to_string(),
+            )
+            .await
+            .unwrap();
+
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            assert!(store.entry(ghost.thread_id).is_none());
+            assert!(store.entry(saved.thread_id).is_some());
+            assert!(store.entry(current.thread_id).is_some());
+            assert!(store.entry(session.thread_id).is_some());
+        });
+        assert!(
+            db.list()
+                .unwrap()
+                .iter()
+                .all(|row| row.thread_id != ghost.thread_id)
+        );
     }
 
     fn setup_panel_with_project(
@@ -2793,19 +2868,13 @@ mod tests {
         let session_id = thread.read_with(&vcx, |t, _| t.session_id().clone());
         let thread_id = crate::test_support::active_thread_id(&panel, &vcx);
 
-        // Empty (draft) threads are persisted with `session_id: None`.
+        // Empty drafts have no metadata row.
         cx.read(|cx| {
             let store = ThreadMetadataStore::global(cx).read(cx);
-            assert_eq!(store.entry_ids().count(), 1);
-            let entry = store.entry(thread_id).expect("draft metadata row");
-            assert!(
-                entry.is_draft(),
-                "expected draft row to have session_id=None, got {:?}",
-                entry.session_id
-            );
+            assert!(store.entry(thread_id).is_none());
         });
 
-        // Updating the title while still a draft keeps the row as a draft.
+        // A title alone does not make an empty draft persistent.
         thread.update_in(&mut vcx, |thread, _window, cx| {
             thread.set_title("Draft Thread".into(), cx).detach();
         });
@@ -2813,12 +2882,7 @@ mod tests {
 
         cx.read(|cx| {
             let store = ThreadMetadataStore::global(cx).read(cx);
-            let entry = store.entry(thread_id).expect("draft metadata row");
-            assert!(entry.is_draft(), "still a draft after title update");
-            assert_eq!(
-                entry.title.as_ref().map(|t| t.as_ref()),
-                Some("Draft Thread")
-            );
+            assert!(store.entry(thread_id).is_none());
         });
 
         // Pushing content promotes the draft: session_id is now populated.

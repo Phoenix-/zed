@@ -359,6 +359,34 @@ struct SerializedActiveThread {
     work_dirs: Option<SerializedPathList>,
 }
 
+pub(crate) fn protected_draft_ids(cx: &App) -> Result<HashSet<ThreadId>> {
+    let kvp = KeyValueStore::global(cx);
+    let mut values = kvp.scoped(AGENT_PANEL_KEY).values()?;
+    if let Some(legacy) = kvp.read_kvp(AGENT_PANEL_KEY)? {
+        values.push(legacy);
+    }
+    let mut ids = HashSet::default();
+    for value in values {
+        let panel: SerializedAgentPanel = serde_json::from_str(&value)?;
+        ids.extend(panel.new_draft_thread_id);
+        ids.extend(panel.last_active_thread.and_then(|thread| thread.thread_id));
+    }
+    for workspace in crate::thread_worktree_archive::all_open_workspaces(cx) {
+        if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
+            let panel = panel.read(cx);
+            ids.extend(
+                panel
+                    .draft_thread
+                    .as_ref()
+                    .map(|draft| draft.read(cx).thread_id),
+            );
+            ids.extend(panel.active_thread_id(cx));
+            ids.extend(panel.retained_threads.keys().copied());
+        }
+    }
+    Ok(ids)
+}
+
 pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
@@ -1817,7 +1845,7 @@ impl AgentPanel {
             } else if *draft.read(cx).agent_key() != self.selected_agent {
                 let old_draft_id = draft.read(cx).thread_id;
                 ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                    store.delete(old_draft_id, cx);
+                    store.delete_metadata(old_draft_id, cx);
                 });
                 self.draft_thread = None;
                 self._draft_editor_observation = None;
@@ -1827,34 +1855,19 @@ impl AgentPanel {
     }
 
     fn draft_has_content(&self, draft: &Entity<ConversationView>, cx: &App) -> bool {
-        let cv = draft.read(cx);
-        if cv.has_pending_selections() || cv.has_saved_input() {
+        let view = draft.read(cx);
+        if view.draft_has_content(cx) {
             return true;
         }
-        if let Some(thread_view) = cv.active_thread() {
-            let thread_view = thread_view.read(cx);
-            let editor = thread_view.message_editor.read(cx);
-            let text = editor.text(cx);
-            if !text.trim().is_empty() {
-                return true;
-            }
-            if !editor.draft_content_blocks_snapshot(cx).is_empty() {
-                return true;
-            }
-        }
-        if let Some(acp_thread) = cv.root_thread(cx) {
-            let thread = acp_thread.read(cx);
-            if !thread.is_draft_thread() || !thread.entries().is_empty() {
-                return true;
-            }
-            if thread
-                .draft_prompt()
-                .is_some_and(|blocks| !blocks.is_empty())
-            {
-                return true;
-            }
-        }
-        crate::draft_prompt_store::has_saved_prompt(cv.thread_id, cx)
+        let current_workspace = self
+            .workspace
+            .upgrade()
+            .map(|workspace| workspace.entity_id());
+        let other_workspaces = crate::thread_worktree_archive::all_open_workspaces(cx)
+            .into_iter()
+            .filter(|workspace| Some(workspace.entity_id()) != current_workspace)
+            .collect::<Vec<_>>();
+        crate::draft_prompt_store::draft_has_user_content(view.thread_id, &other_workspaces, cx)
     }
 
     /// Reattaches the panel's new-draft slot to the persisted `thread_id`,
@@ -3044,7 +3057,7 @@ impl AgentPanel {
             // linger as a ghost entry in the sidebar.
             let old_draft_id = draft.read(cx).thread_id;
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                store.delete(old_draft_id, cx);
+                store.delete_metadata(old_draft_id, cx);
             });
 
             self.draft_thread = None;
@@ -3201,6 +3214,10 @@ impl AgentPanel {
         conversation_view: Entity<ConversationView>,
         cx: &mut Context<Self>,
     ) {
+        conversation_view.update(cx, |view, cx| {
+            view.is_ephemeral_draft = true;
+            cx.emit(RootThreadUpdated);
+        });
         if let Some(old_draft) = self.draft_thread.take() {
             let old_id = old_draft.read(cx).thread_id;
             let new_id = conversation_view.read(cx).thread_id;
@@ -3209,7 +3226,7 @@ impl AgentPanel {
                     self.insert_retained_thread(old_id, old_draft, cx);
                 } else {
                     ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                        store.delete(old_id, cx);
+                        store.delete_metadata(old_id, cx);
                     });
                 }
             }
@@ -4250,6 +4267,7 @@ impl AgentPanel {
         conversation_view: Entity<ConversationView>,
         cx: &mut Context<Self>,
     ) {
+        conversation_view.update(cx, |view, _cx| view.is_ephemeral_draft = false);
         self.retained_threads
             .insert(thread_id, conversation_view.clone());
         self.observe_retained_thread(thread_id, conversation_view, cx);
@@ -8814,6 +8832,46 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_empty_draft_reload_does_not_create_metadata(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+            panel.serialize(cx);
+        });
+        cx.run_until_parked();
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let restored = AgentPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .unwrap();
+        restored.update_in(cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(ThreadMetadataStore::global(cx).read(cx).is_empty()));
+    }
+
+    #[gpui::test]
     async fn test_draft_promotion_creates_metadata_and_new_session_on_reload(
         cx: &mut TestAppContext,
     ) {
@@ -8873,17 +8931,10 @@ mod tests {
         let draft_session_id = active_session_id(&panel, cx);
         let thread_id = active_thread_id(&panel, cx);
 
-        // A draft thread is persisted with session_id: None.
+        // An empty draft has no metadata row.
         cx.update(|_window, cx| {
             let store = ThreadMetadataStore::global(cx).read(cx);
-            let entry = store
-                .entry(thread_id)
-                .expect("draft thread should have a metadata row");
-            assert!(
-                entry.is_draft(),
-                "draft thread metadata should have session_id=None, got {:?}",
-                entry.session_id,
-            );
+            assert!(store.entry(thread_id).is_none());
         });
 
         // Type into the message editor; the editor observer pushes the text
@@ -8892,6 +8943,14 @@ mod tests {
         crate::test_support::type_draft_prompt(&panel, "Hello from draft", cx);
         panel.update(cx, |panel, cx| panel.serialize(cx));
         cx.run_until_parked();
+        cx.update(|_window, cx| {
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(thread_id)
+                    .is_some()
+            );
+        });
 
         let async_cx = cx.update(|window, cx| window.to_async(cx));
         let reloaded_panel = AgentPanel::load(workspace.downgrade(), async_cx)
@@ -13070,6 +13129,17 @@ mod tests {
         let initial_thread_id =
             panel.read_with(cx, |panel, cx| panel.active_thread_id(cx).unwrap());
 
+        let conversation = panel.read_with(cx, |panel, _| panel.draft_thread.clone().unwrap());
+        conversation.update(cx, |_, cx| cx.emit(RootThreadUpdated));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(initial_thread_id)
+                    .is_none()
+            );
+        });
         panel.read_with(cx, |panel, cx| {
             assert!(!panel.draft_has_content(panel.draft_thread.as_ref().unwrap(), cx));
         });
@@ -13131,6 +13201,34 @@ mod tests {
             active_text, None,
             "fresh ephemeral draft should start empty, not carry the parked draft's prompt"
         );
+        cx.update(|_, cx| {
+            let store = ThreadMetadataStore::global(cx).read(cx);
+            assert!(store.entry(initial_thread_id).is_some());
+            assert!(store.entry(active_thread_id).is_none());
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.activate_retained_thread(initial_thread_id, false, window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(active_thread_id)
+                    .is_none()
+            );
+        });
+        message_editor.update_in(cx, |editor, window, cx| editor.set_text("", window, cx));
+        cx.executor().timer(Duration::from_secs(1)).await;
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(initial_thread_id)
+                    .is_none()
+            );
+        });
     }
 
     /// When the user is viewing a *parked* draft (selected from the
