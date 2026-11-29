@@ -2,7 +2,7 @@ use std::{ops::Range, sync::Arc};
 
 use acp_thread::{AcpThread, AgentThreadEntry, AssistantMessageChunk, ToolCall};
 use agent::ThreadStore;
-use agent_client_protocol::schema::v2 as acp_v2;
+use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::AgentSettings;
 use collections::{HashMap, HashSet};
 use editor::{
@@ -70,6 +70,7 @@ pub struct EntryViewState {
     expand_command_cards_by_default: bool,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_acp_subagent_cards: HashSet<acp_v2::SessionId>,
+    expanded_session_message_cards: HashSet<acp_v2::MessageId>,
 }
 
 impl EntryViewState {
@@ -104,6 +105,7 @@ impl EntryViewState {
             command_expansion_overrides: HashMap::default(),
             expand_command_cards_by_default: false,
             expanded_acp_subagent_cards: HashSet::default(),
+            expanded_session_message_cards: HashSet::default(),
         }
     }
 
@@ -156,6 +158,17 @@ impl EntryViewState {
     pub(crate) fn toggle_acp_subagent_card_expansion(&mut self, session_id: &acp_v2::SessionId) {
         if !self.expanded_acp_subagent_cards.remove(session_id) {
             self.expanded_acp_subagent_cards.insert(session_id.clone());
+        }
+    }
+
+    pub(crate) fn is_session_message_card_expanded(&self, message_id: &acp_v2::MessageId) -> bool {
+        self.expanded_session_message_cards.contains(message_id)
+    }
+
+    pub(crate) fn toggle_session_message_card_expansion(&mut self, message_id: &acp_v2::MessageId) {
+        if !self.expanded_session_message_cards.remove(message_id) {
+            self.expanded_session_message_cards
+                .insert(message_id.clone());
         }
     }
 
@@ -479,7 +492,7 @@ impl EntryViewState {
                                 let element = create_terminal(
                                     self.workspace.clone(),
                                     self.project.clone(),
-                                    terminal.clone(),
+                                    terminal,
                                     window,
                                     cx,
                                 )
@@ -965,7 +978,7 @@ mod tests {
     use std::sync::Arc;
 
     use acp_thread::{AgentConnection, StubAgentConnection};
-    use agent_client_protocol::schema::{v1 as acp_v1, v2 as acp_v2};
+    use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
     use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
     use editor::RowInfo;
     use fs::FakeFs;

@@ -111,7 +111,7 @@ pub use element::{
     CursorLayout, EditorElement, HighlightedRange, HighlightedRangeLine, PointForPosition,
     file_status_label_color, render_breadcrumb_text,
 };
-pub use git::blame::{BlameRenderer, GitBlame};
+pub use git::blame::{BlameRenderer, GitBlame, MAX_RELATIVE_TIMESTAMP};
 pub use git::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, HiddenDiffHunkRenderer,
     HiddenUnstagedDiffHunkRenderer, render_diff_hunk_controls, set_blame_renderer,
@@ -345,9 +345,6 @@ pub enum ConflictsOurs {}
 pub enum ConflictsTheirs {}
 pub enum ConflictsOursMarker {}
 pub enum ConflictsTheirsMarker {}
-
-pub struct HunkAddedColor;
-pub struct HunkRemovedColor;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Navigated {
@@ -930,6 +927,16 @@ struct GutterHoverButton {
     is_active: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LspDataKind {
+    PullDiagnostics,
+    DocumentColors,
+    DocumentLinks,
+    FoldingRanges,
+    CodeLens,
+    DocumentSymbols,
+}
+
 enum CodeActionsForSelection {
     None,
     Fetching(Shared<Task<Option<ActionFetchReady>>>),
@@ -1040,7 +1047,6 @@ pub struct Editor {
     show_diff_review_button: bool,
     show_wrap_guides: Option<bool>,
     show_indent_guides: Option<bool>,
-    buffers_with_disabled_indent_guides: HashSet<BufferId>,
     highlight_order: usize,
     highlighted_rows: TypeIdHashMap<Vec<RowHighlight>>,
     background_highlights: HashMap<HighlightKey, BackgroundHighlight>,
@@ -1121,7 +1127,7 @@ pub struct Editor {
     use_auto_surround: bool,
     use_selection_highlight: bool,
     auto_replace_emoji_shortcode: bool,
-    jsx_tag_auto_close_enabled_in_any_buffer: bool,
+    jsx_tag_auto_close_enabled_buffers: HashSet<BufferId>,
     show_git_blame_gutter: bool,
     show_git_blame_inline: bool,
     show_git_blame_inline_delay_task: Option<Task<()>>,
@@ -1173,7 +1179,8 @@ pub struct Editor {
     /// Counter for generating unique comment IDs.
     next_review_comment_id: usize,
     hovered_diff_hunk_row: Option<DisplayRow>,
-    pull_diagnostics_task: Task<()>,
+    lsp_data_tasks: HashMap<BufferId, HashMap<LspDataKind, Shared<Task<()>>>>,
+    offscreen_lsp_data_tasks: HashMap<LspDataKind, (BufferId, Task<()>)>,
     in_project_search: bool,
     previous_search_ranges: Option<Arc<[Range<Anchor>]>>,
     breadcrumb_header: Option<String>,
@@ -1199,10 +1206,7 @@ pub struct Editor {
     colors: Option<LspColorData>,
     code_lens: Option<CodeLensState>,
     post_scroll_update: Task<()>,
-    refresh_colors_task: Task<()>,
-    refresh_code_lens_task: Task<()>,
     use_document_folding_ranges: bool,
-    refresh_folding_ranges_task: Task<()>,
     inlay_hints: Option<LspInlayHintData>,
     folding_newlines: Task<()>,
     select_next_options: Option<SelectSearchOptions>,
@@ -1215,7 +1219,6 @@ pub struct Editor {
     bracket_fetched_tree_sitter_chunks: HashMap<Range<text::Anchor>, HashSet<Range<BufferRow>>>,
     semantic_token_state: SemanticTokenState,
     pub(crate) refresh_matching_bracket_highlights_task: Task<()>,
-    refresh_document_symbols_task: Shared<Task<()>>,
     lsp_document_links: LspDocumentLinks,
     lsp_document_symbols: HashMap<BufferId, Vec<OutlineItem<text::Anchor>>>,
     refresh_outline_symbols_at_cursor_at_cursor_task: Task<()>,
@@ -1914,8 +1917,6 @@ impl Editor {
             .clone_state(&self.scroll_manager, &my_snapshot, &clone_snapshot, cx);
         clone.searchable = self.searchable;
         clone.read_only = self.read_only;
-        clone.buffers_with_disabled_indent_guides =
-            self.buffers_with_disabled_indent_guides.clone();
         clone.enable_mouse_wheel_zoom = self.enable_mouse_wheel_zoom;
         clone.enable_lsp_data = self.enable_lsp_data;
         clone.needs_initial_data_update = self.enable_lsp_data;
@@ -2433,7 +2434,6 @@ impl Editor {
             show_diff_review_button: false,
             show_wrap_guides: None,
             show_indent_guides,
-            buffers_with_disabled_indent_guides: HashSet::default(),
             highlight_order: 0,
             highlighted_rows: Default::default(),
             background_highlights: HashMap::default(),
@@ -2482,7 +2482,7 @@ impl Editor {
             use_auto_surround: true,
             use_selection_highlight: true,
             auto_replace_emoji_shortcode: false,
-            jsx_tag_auto_close_enabled_in_any_buffer: false,
+            jsx_tag_auto_close_enabled_buffers: HashSet::default(),
             leader_id: None,
             remote_id: None,
             hover_state: HoverState::default(),
@@ -2561,13 +2561,11 @@ impl Editor {
                 })
                 .unwrap_or_default(),
             runnables: RunnableData::new(),
-            pull_diagnostics_task: Task::ready(()),
+            lsp_data_tasks: HashMap::default(),
+            offscreen_lsp_data_tasks: HashMap::default(),
             colors: None,
             code_lens: None,
-            refresh_colors_task: Task::ready(()),
-            refresh_code_lens_task: Task::ready(()),
             use_document_folding_ranges: false,
-            refresh_folding_ranges_task: Task::ready(()),
             inlay_hints: None,
             next_color_inlay_id: 0,
             post_scroll_update: Task::ready(()),
@@ -2604,7 +2602,6 @@ impl Editor {
             bracket_fetched_tree_sitter_chunks: HashMap::default(),
             number_deleted_lines: false,
             refresh_matching_bracket_highlights_task: Task::ready(()),
-            refresh_document_symbols_task: Task::ready(()).shared(),
             lsp_document_links: LspDocumentLinks::new(cx),
             lsp_document_symbols: HashMap::default(),
             refresh_outline_symbols_at_cursor_at_cursor_task: Task::ready(()),
@@ -2660,9 +2657,8 @@ impl Editor {
                                 new_anchor.offset,
                             );
                         });
-
-                        editor.update_data_on_scroll(true, window, cx);
                     }
+                    editor.update_data_on_scroll(true, window, cx);
                     editor.refresh_sticky_headers(&editor.snapshot(window, cx), cx);
                 }
                 EditorEvent::Edited { .. } => {
@@ -3849,7 +3845,6 @@ impl Editor {
                         |_, theme| theme.colors().editor_document_highlight_write_background,
                         cx,
                     );
-                    cx.notify();
                 })
                 .log_err();
             }
@@ -4895,10 +4890,7 @@ impl Editor {
         // Fill in the environmental variables from the tree-sitter captures
         let mut captured_task_variables = TaskVariables::default();
         for (capture_name, value) in tasks.extra_variables.clone() {
-            captured_task_variables.insert(
-                task::VariableName::Custom(capture_name.into()),
-                value.clone(),
-            );
+            captured_task_variables.insert(task::VariableName::Custom(capture_name.into()), value);
         }
         project.update(cx, |project, cx| {
             project.task_store().update(cx, |task_store, cx| {
@@ -5174,11 +5166,10 @@ impl Editor {
                         let autoclose_enabled =
                             self.use_autoclose && snapshot_settings.use_autoclose;
                         if autoclose_enabled {
-                            let start = snapshot.anchor_after(selection_head);
-                            let end = snapshot.anchor_after(selection_head);
+                            let anchor = snapshot.anchor_after(selection_head);
                             self.autoclose_regions.push(AutocloseRegion {
                                 selection_id: selection.id,
-                                range: start..end,
+                                range: anchor..anchor,
                                 pair,
                             });
                         }
@@ -5994,7 +5985,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.manipulate_immutable_lines(window, cx, |lines| {
-            lines.sort_by_key(|&line| line.chars().count())
+            lines.sort_by_cached_key(|&line| line.chars().count())
         })
     }
 
@@ -6005,7 +5996,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.manipulate_immutable_lines(window, cx, |lines| {
-            lines.sort_by_key(|line| line.to_lowercase())
+            lines.sort_by_cached_key(|line| line.to_lowercase())
         })
     }
 
@@ -6035,6 +6026,18 @@ impl Editor {
 
     fn enable_wrap_selections_in_tag(&self, cx: &App) -> bool {
         let snapshot = self.buffer.read(cx).snapshot(cx);
+
+        // No selection can be in a language with wrap characters when neither the buffer nor the
+        // diff base text shown in its expanded deleted hunks has one.
+        if let Some(buffer) = snapshot.as_singleton()
+            && !buffer.has_language_with_wrap_characters()
+            && snapshot
+                .diff_for_buffer_id(buffer.remote_id())
+                .is_none_or(|diff| !diff.base_text().has_language_with_wrap_characters())
+        {
+            return false;
+        }
+
         for selection in self.selections.disjoint_anchors_arc().iter() {
             if snapshot
                 .language_at(selection.start)
@@ -8470,13 +8473,30 @@ impl Editor {
 
         let project = project.read(cx);
         let multi_buffer = self.buffer.read(cx);
-        let snapshot = multi_buffer.snapshot(cx);
 
+        if let Some(buffer) = multi_buffer.as_singleton() {
+            // A pending selection alone does not count, as in the general case below.
+            return !self.selections.disjoint_anchors().is_empty()
+                && project.supports_range_formatting(&buffer, cx);
+        }
+
+        let snapshot = multi_buffer.read(cx);
+        let mut previous_buffer_id = None;
         self.selections
             .disjoint_anchor_ranges()
             .flat_map(|range| [range.start, range.end])
-            .filter_map(|anchor| snapshot.anchor_to_buffer_anchor(anchor))
-            .filter_map(|(_, buffer_snapshot)| multi_buffer.buffer(buffer_snapshot.remote_id()))
+            .filter_map(|anchor| {
+                anchor.buffer_id().or_else(|| {
+                    snapshot
+                        .anchor_to_buffer_anchor(anchor)
+                        .map(|(_, buffer_snapshot)| buffer_snapshot.remote_id())
+                })
+            })
+            // Selections are ordered, so this collapses each run of selections in the same buffer
+            // into a single range formatting check. `Itertools::dedup` would read a whole run
+            // before yielding its buffer.
+            .filter(|buffer_id| previous_buffer_id.replace(*buffer_id) != Some(*buffer_id))
+            .filter_map(|buffer_id| multi_buffer.buffer(buffer_id))
             .any(|buffer| project.supports_range_formatting(&buffer, cx))
     }
 
@@ -10161,11 +10181,13 @@ impl Editor {
                 ranges,
                 path_key,
             } => {
+                jsx_tag_auto_close::refresh_enabled_for_buffer(self, buffer, cx);
                 if let Some(hovered_link_state) = self.hovered_link_state.as_mut() {
                     hovered_link_state.symbol_range = None;
                 }
                 self.refresh_document_highlights(cx);
                 let buffer_id = buffer.read(cx).remote_id();
+                self.remove_invalid_lsp_data(&[buffer_id], false, cx);
                 if self.buffer.read(cx).diff_for(buffer_id).is_none()
                     && let Some(project) = self.project.clone()
                 {
@@ -10189,6 +10211,7 @@ impl Editor {
                 });
             }
             multi_buffer::Event::BuffersRemoved { removed_buffer_ids } => {
+                self.remove_invalid_lsp_data(removed_buffer_ids, true, cx);
                 if let Some(inlay_hints) = &mut self.inlay_hints {
                     inlay_hints.remove_inlay_chunk_data(removed_buffer_ids);
                 }
@@ -10197,6 +10220,7 @@ impl Editor {
                     cx,
                 );
                 for buffer_id in removed_buffer_ids {
+                    self.jsx_tag_auto_close_enabled_buffers.remove(buffer_id);
                     self.registered_buffers.remove(buffer_id);
                     self.clear_runnables(Some(*buffer_id));
                     self.semantic_token_state.invalidate_buffer(buffer_id);
@@ -10213,7 +10237,6 @@ impl Editor {
                 });
                 self.inlay_hint_visibility_changed(cx);
 
-                jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, multibuffer, cx);
                 cx.emit(EditorEvent::BuffersRemoved {
                     removed_buffer_ids: removed_buffer_ids.clone(),
                 });
@@ -10231,7 +10254,9 @@ impl Editor {
                 self.refresh_runnables(Some(*buffer_id), window, cx);
                 self.refresh_selected_text_highlights(&self.display_snapshot(cx), true, window, cx);
                 self.colorize_brackets(true, cx);
-                jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, multibuffer, cx);
+                if let Some(buffer) = multibuffer.read(cx).buffer(*buffer_id) {
+                    jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
+                }
 
                 cx.emit(EditorEvent::Reparsed(*buffer_id));
             }
@@ -10254,12 +10279,17 @@ impl Editor {
                     self.refresh_inlay_hints(InlayHintRefreshReason::ServerRemoved, cx);
                     self.refresh_document_highlights(cx);
                 }
-                jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, multibuffer, cx);
+                if let Some(buffer) = multibuffer.read(cx).buffer(*buffer_id) {
+                    jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
+                }
                 cx.emit(EditorEvent::Reparsed(*buffer_id));
                 self.update_edit_prediction_settings(cx);
                 cx.notify();
             }
-            multi_buffer::Event::SettingsChanged => {
+            multi_buffer::Event::SettingsChanged(buffer_id) => {
+                if let Some(buffer) = multibuffer.read(cx).buffer(*buffer_id) {
+                    jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
+                }
                 let new_language_settings = self.fetch_applicable_language_settings(cx);
                 if new_language_settings != self.applicable_language_settings {
                     self.applicable_language_settings = new_language_settings;
@@ -10268,7 +10298,11 @@ impl Editor {
             }
             multi_buffer::Event::DirtyChanged => cx.emit(EditorEvent::DirtyChanged),
             multi_buffer::Event::Saved => cx.emit(EditorEvent::Saved),
-            multi_buffer::Event::FileHandleChanged => {
+            multi_buffer::Event::FileHandleChanged(buffer_id) => {
+                if let Some(buffer) = self.buffer.read(cx).buffer(*buffer_id) {
+                    jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
+                }
+
                 cx.emit(EditorEvent::TitleChanged);
                 cx.emit(EditorEvent::FileHandleChanged);
             }
@@ -10358,6 +10392,7 @@ impl Editor {
     }
 
     fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, &self.buffer.clone(), cx);
         let new_language_settings = self.fetch_applicable_language_settings(cx);
         let language_settings_changed = new_language_settings != self.applicable_language_settings;
         self.applicable_language_settings = new_language_settings;
@@ -10478,7 +10513,7 @@ impl Editor {
                     self.refresh_document_links(None, cx);
                 } else {
                     self.lsp_document_links.per_buffer.clear();
-                    self.lsp_document_links.refresh_task = Task::ready(());
+                    self.clear_lsp_data_tasks(LspDataKind::DocumentLinks);
                 }
             }
 
@@ -11433,6 +11468,110 @@ impl Editor {
         self.refresh_folding_ranges(for_buffer, window, cx);
         self.refresh_code_lenses(for_buffer, window, cx);
         self.refresh_document_symbols(for_buffer, cx);
+    }
+
+    fn lsp_data_buffers(
+        &self,
+        for_buffer: Option<BufferId>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Entity<Buffer>> {
+        self.visible_buffers(cx)
+            .into_iter()
+            .filter(|buffer| self.is_lsp_relevant(buffer.read(cx).file(), cx))
+            .chain(for_buffer.and_then(|buffer_id| self.buffer.read(cx).buffer(buffer_id)))
+            .filter(|buffer| {
+                let buffer_id = buffer.read(cx).remote_id();
+                for_buffer.is_none_or(|for_buffer| for_buffer == buffer_id)
+                    && self.registered_buffers.contains_key(&buffer_id)
+            })
+            .unique_by(|buffer| buffer.read(cx).remote_id())
+            .collect()
+    }
+
+    fn is_buffer_visible(&self, buffer_id: BufferId, cx: &mut Context<Self>) -> bool {
+        self.buffer.read(cx).is_singleton()
+            || self
+                .visible_buffers(cx)
+                .iter()
+                .any(|buffer| buffer.read(cx).remote_id() == buffer_id)
+    }
+
+    fn spawn_lsp_data_tasks(
+        &mut self,
+        kind: LspDataKind,
+        for_buffer: Option<BufferId>,
+        buffers: Vec<Entity<Buffer>>,
+        cx: &mut Context<Self>,
+        spawn: impl Fn(Entity<Buffer>, &mut Context<Self>) -> Task<()>,
+    ) {
+        let Some(buffer_id) = for_buffer else {
+            self.clear_lsp_data_tasks(kind);
+            for buffer in buffers {
+                let buffer_id = buffer.read(cx).remote_id();
+                let task = spawn(buffer, cx).shared();
+                self.insert_lsp_data_task(kind, buffer_id, task);
+            }
+            return;
+        };
+
+        if let Some(tasks) = self.lsp_data_tasks.get_mut(&buffer_id) {
+            tasks.remove(&kind);
+        }
+        if self
+            .offscreen_lsp_data_tasks
+            .get(&kind)
+            .is_some_and(|(task_buffer_id, _)| *task_buffer_id == buffer_id)
+        {
+            self.offscreen_lsp_data_tasks.remove(&kind);
+        }
+        let is_visible = self.is_buffer_visible(buffer_id, cx);
+        for buffer in buffers {
+            let task = spawn(buffer, cx);
+            if is_visible {
+                self.insert_lsp_data_task(kind, buffer_id, task.shared());
+            } else {
+                self.offscreen_lsp_data_tasks
+                    .insert(kind, (buffer_id, task));
+            }
+        }
+    }
+
+    fn insert_lsp_data_task(
+        &mut self,
+        kind: LspDataKind,
+        buffer_id: BufferId,
+        task: Shared<Task<()>>,
+    ) {
+        self.lsp_data_tasks
+            .entry(buffer_id)
+            .or_default()
+            .insert(kind, task);
+    }
+
+    fn clear_lsp_data_tasks(&mut self, kind: LspDataKind) {
+        for tasks in self.lsp_data_tasks.values_mut() {
+            tasks.remove(&kind);
+        }
+        self.offscreen_lsp_data_tasks.remove(&kind);
+    }
+
+    fn remove_invalid_lsp_data(
+        &mut self,
+        buffer_ids: &[BufferId],
+        buffers_removed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        for buffer_id in buffer_ids {
+            if snapshot.buffer_for_id(*buffer_id).is_none() {
+                self.lsp_data_tasks.remove(buffer_id);
+                self.offscreen_lsp_data_tasks
+                    .retain(|_, (task_buffer_id, _)| task_buffer_id != buffer_id);
+            }
+        }
+        self.remove_invalid_code_lenses(buffer_ids, buffers_removed, &snapshot, cx);
+        self.remove_invalid_inline_diagnostics(buffer_ids, buffers_removed, &snapshot, cx);
+        self.remove_invalid_document_colors(buffer_ids, buffers_removed, &snapshot, cx);
     }
 
     fn is_eligible_for_language_detection(buffer: &Buffer) -> bool {
@@ -12438,11 +12577,10 @@ impl EditorSnapshot {
                 self.git_blame_gutter_max_author_length
                     .map(|max_author_length| {
                         let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
-                        const MAX_RELATIVE_TIMESTAMP: &str = "2 years, 11 months ago";
 
                         let max_char_count = max_author_length.min(renderer.max_author_length())
                             + ::git::SHORT_SHA_LENGTH
-                            + MAX_RELATIVE_TIMESTAMP.len();
+                            + renderer.max_timestamp_width(cx);
 
                         ch_advance * max_char_count
                             + renderer.blame_entry_non_text_width(window, cx)

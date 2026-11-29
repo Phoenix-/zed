@@ -31,7 +31,7 @@ use acp_thread::{
     SessionListUpdate, SessionStateSnapshot, interactivity::interactivity_from_meta,
 };
 use agent::ThreadStore;
-use agent_client_protocol::schema::v2 as acp;
+use agent_client_protocol::v2::schema as acp;
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use collections::{HashMap, HashSet};
@@ -49,7 +49,7 @@ use project::{
     AgentId,
     agent_server_store::{AllAgentServersSettings, CustomAgentServerSettings},
 };
-use remote::{RemoteConnectionOptions, remote_connection_identity};
+use remote::{RemoteConnectionOptions, remote_connection_persistence_key};
 use settings::SettingsStore;
 use util::{ResultExt as _, path_list::PathList};
 
@@ -112,9 +112,7 @@ impl SessionSource {
         Self {
             agent_id,
             remote: remote_connection.map(|remote_connection| {
-                remote_connection_identity(remote_connection)
-                    .persistence_key()
-                    .into()
+                remote_connection_persistence_key(remote_connection).into()
             }),
         }
     }
@@ -126,7 +124,7 @@ impl SessionSource {
     pub fn is_on_host(&self, remote: Option<&RemoteConnectionOptions>) -> bool {
         self.remote.as_deref()
             == remote
-                .map(|host| remote_connection_identity(host).persistence_key())
+                .map(|host| remote_connection_persistence_key(host))
                 .as_deref()
     }
 
@@ -477,9 +475,9 @@ impl SessionAutoImport {
             .read(cx)
             .auto_import_agent_ids(cx)
             .into_iter()
-            .map(|agent_id| SessionSource::new(agent_id, remote_connection.as_ref()))
+            .map(|agent_id| SessionSource::new(agent_id, remote_connection))
             .collect();
-        (remote_connection, sources)
+        (remote_connection.cloned(), sources)
     }
 
     /// Watches the session lists of the agents this store is connected to, and
@@ -739,11 +737,7 @@ impl SessionAutoImport {
                 let thread = thread.read(cx);
                 let thread_source = SessionSource::new(
                     thread.connection().agent_id(),
-                    thread
-                        .project()
-                        .read(cx)
-                        .remote_connection_options(cx)
-                        .as_ref(),
+                    thread.project().read(cx).remote_connection_options(cx),
                 );
                 (&thread_source == source).then(|| thread.session_id().clone())
             })
@@ -1196,8 +1190,7 @@ fn agent_threads<'a>(
                 && match (&source.remote, &thread.remote_connection) {
                     (None, None) => true,
                     (Some(remote), Some(remote_connection)) => {
-                        remote_connection_identity(remote_connection).persistence_key()
-                            == remote.as_ref()
+                        remote_connection_persistence_key(remote_connection) == remote.as_ref()
                     }
                     _ => false,
                 }
@@ -1877,7 +1870,7 @@ mod tests {
     }
 
     fn info_update(update: serde_json::Value) -> AgentSessionInfoUpdate {
-        serde_json::from_value::<agent_client_protocol::schema::v1::SessionInfoUpdate>(update)
+        serde_json::from_value::<agent_client_protocol::v1::schema::SessionInfoUpdate>(update)
             .expect("session info update")
             .into()
     }
@@ -2570,7 +2563,7 @@ mod tests {
         let list = FakeSessionList::new(true, vec![session("coder", "Coder", "/project", 2)]);
         watch(&auto_import, &list, cx);
 
-        let update: agent_client_protocol::schema::v1::SessionInfoUpdate =
+        let update: agent_client_protocol::v1::schema::SessionInfoUpdate =
             serde_json::from_value(serde_json::json!({
                 "title": "Coder",
                 "_meta": {"gorynych/parentSessionId": "coordinator"}
@@ -2584,7 +2577,7 @@ mod tests {
         assert_eq!(parent("coder", cx).as_deref(), Some("coordinator"));
 
         // An update without the key keeps the link.
-        let update: agent_client_protocol::schema::v1::SessionInfoUpdate =
+        let update: agent_client_protocol::v1::schema::SessionInfoUpdate =
             serde_json::from_value(serde_json::json!({"title": "Renamed"}))
                 .expect("session info update");
         list.send(SessionListUpdate::SessionInfo {

@@ -8,7 +8,7 @@
 //! flag for its sessions, which clients set with `_gorynych/archive`.
 
 use agent_client_protocol::{
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, schema::v1 as acp, schema::v2 as acp_v2,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, v1::schema as acp, v2::schema as acp_v2,
 };
 use anyhow::{Result, anyhow};
 use gpui::{App, AsyncApp, Task};
@@ -144,7 +144,7 @@ mod tests {
     use super::*;
     use crate::acp::{ForegroundWork, drain_foreground_queue, v1::connect_client_future};
     use acp_thread::{AgentSessionList as _, SessionListUpdate};
-    use agent_client_protocol::{Agent, Client, ConnectionTo};
+    use agent_client_protocol::{Agent, Client, v1::ConnectionTo};
     use collections::HashMap;
     use futures::{StreamExt as _, channel::mpsc};
     use gpui::AppContext as _;
@@ -208,7 +208,7 @@ mod tests {
         let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
         let _agent_task = cx.background_spawn(
             Agent
-                .builder()
+                .v1()
                 .name("groups-agent")
                 .on_receive_request(
                     async move |request: GetAttributesRequest, responder, _cx| {
@@ -260,16 +260,15 @@ mod tests {
                 .connect_to(agent_transport),
         );
         let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
-        let _client_task =
-            cx.background_spawn(Client.builder().name("groups-client").connect_with(
-                client_transport,
-                move |connection: ConnectionTo<Agent>| async move {
-                    connection_tx.send(connection).ok();
-                    futures::future::pending::<Result<(), acp::Error>>().await
-                },
-            ));
+        let _client_task = cx.background_spawn(Client.v1().name("groups-client").connect_with(
+            client_transport,
+            move |connection: ConnectionTo<Agent>| async move {
+                connection_tx.send(connection).ok();
+                futures::future::pending::<Result<(), agent_client_protocol::Error>>().await
+            },
+        ));
         let connection = connection_rx.await.expect("client connection");
-        let mut list = AcpSessionList::new(connection, false);
+        let mut list = AcpSessionList::new(connection, Default::default(), false);
         let session_id = acp_v2::SessionId::new("session-1");
         assert!(
             cx.update(|cx| list.list_groups("project", cx))
@@ -324,7 +323,7 @@ mod tests {
         let listing_metas = Arc::new(Mutex::new(Vec::new()));
         let _agent_task = cx.background_spawn(
             Agent
-                .builder()
+                .v1()
                 .name("archive-agent")
                 .on_receive_request(
                     {
@@ -338,7 +337,8 @@ mod tests {
                             if known {
                                 responder.respond(serde_json::json!({}))
                             } else {
-                                responder.respond_with_error(acp::Error::resource_not_found(None))
+                                responder
+                                    .respond_with_error(acp::Error::resource_not_found(None).into())
                             }
                         }
                     },
@@ -360,17 +360,16 @@ mod tests {
                 .connect_to(agent_transport),
         );
         let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
-        let _client_task =
-            cx.background_spawn(Client.builder().name("archive-client").connect_with(
-                client_transport,
-                move |connection: ConnectionTo<Agent>| async move {
-                    connection_tx.send(connection).ok();
-                    futures::future::pending::<Result<(), acp::Error>>().await
-                },
-            ));
+        let _client_task = cx.background_spawn(Client.v1().name("archive-client").connect_with(
+            client_transport,
+            move |connection: ConnectionTo<Agent>| async move {
+                connection_tx.send(connection).ok();
+                futures::future::pending::<Result<(), agent_client_protocol::Error>>().await
+            },
+        ));
         let connection = connection_rx.await.expect("client connection");
 
-        let mut session_list = AcpSessionList::new(connection, false);
+        let mut session_list = AcpSessionList::new(connection, Default::default(), false);
         let known = acp_v2::SessionId::new("known");
         cx.update(|cx| session_list.set_session_archived(&known, true, cx))
             .await
@@ -416,11 +415,11 @@ mod tests {
     ) {
         let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
         let (agent_connection_tx, agent_connection_rx) = futures::channel::oneshot::channel();
-        let _agent_task = cx.background_spawn(Agent.builder().name("changes-agent").connect_with(
+        let _agent_task = cx.background_spawn(Agent.v1().name("changes-agent").connect_with(
             agent_transport,
             move |connection: ConnectionTo<agent_client_protocol::Client>| async move {
                 agent_connection_tx.send(connection).ok();
-                futures::future::pending::<Result<(), acp::Error>>().await
+                futures::future::pending::<Result<(), agent_client_protocol::Error>>().await
             },
         ));
 
@@ -436,7 +435,7 @@ mod tests {
         let client_connection = connection_rx.await.expect("client connection");
         let agent_connection = agent_connection_rx.await.expect("agent connection");
 
-        let mut session_list = AcpSessionList::new(client_connection, false);
+        let mut session_list = AcpSessionList::new(client_connection, Default::default(), false);
         session_list.supports_groups = true;
         let session_list = Rc::new(session_list);
         session_list.apply_change(SessionsChangedNotification {
@@ -457,6 +456,7 @@ mod tests {
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates: false,
+            auth_status: Default::default(),
             session_state: Rc::new(RefCell::new(
                 crate::acp::v1::session_state::SessionStateExtension::from_enabled(false),
             )),

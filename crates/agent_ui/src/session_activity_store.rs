@@ -6,7 +6,7 @@
 //! them only when their revision is newer. Losing the connection forgets them, so a
 //! stale running state never outlives the agent that reported it.
 
-use agent_client_protocol::schema::v2 as acp;
+use agent_client_protocol::v2::schema as acp;
 use collections::{HashMap, HashSet};
 use gpui::{App, AppContext as _, Context, Entity, Global};
 use ui::AgentThreadStatus;

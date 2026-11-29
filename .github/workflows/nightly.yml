@@ -87,11 +87,15 @@ jobs:
           # git and ssh password prompts, and it's the `zed` command.
           Copy-Item (Join-Path $out 'cli.exe') (Join-Path $stage 'bin\zed.exe')
           Copy-Item 'crates\zed\resources\windows\zed.sh' (Join-Path $stage 'bin\zed')
-          Copy-Item (Join-Path $out 'auto_update_helper.exe') (Join-Path $stage 'tools')
+          Copy-Item (Join-Path $out 'auto-update-helper.exe') (Join-Path $stage 'tools\auto_update_helper.exe')
           # The server zed.exe uploads to Windows machines it opens remote
           # projects on, packed like upstream's: a zip with remote_server.exe.
-          Compress-Archive -Path (Join-Path $out 'remote_server.exe') -DestinationPath (Join-Path $stage 'remote-server\zed-remote-server-windows-x86_64.zip')
-          & .\script\validate-gorynych-package.ps1 -Stage $stage -RemoteServer (Join-Path $out 'remote_server.exe')
+          $remoteServer = Join-Path $out 'remote-server.exe'
+          $archiveEntry = Join-Path $stage 'remote-server\remote_server.exe'
+          Copy-Item -LiteralPath $remoteServer -Destination $archiveEntry
+          Compress-Archive -LiteralPath $archiveEntry -DestinationPath (Join-Path $stage 'remote-server\zed-remote-server-windows-x86_64.zip')
+          Remove-Item -LiteralPath $archiveEntry
+          & .\script\validate-gorynych-package.ps1 -Stage $stage -RemoteServer $remoteServer
           $zip = Join-Path $env:RUNNER_TEMP $env:ASSET
           if (Test-Path $zip) { Remove-Item -Force $zip }
           $ErrorActionPreference = 'Continue'

@@ -8,7 +8,7 @@
 //! that table. A link belongs to a session of one agent on one machine, while the
 //! parent may be a session of another agent.
 
-use agent_client_protocol::schema::v2 as acp;
+use agent_client_protocol::v2::schema as acp;
 use anyhow::Context as _;
 use collections::{HashMap, HashSet};
 use db::{

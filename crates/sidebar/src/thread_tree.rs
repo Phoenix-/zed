@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use agent_client_protocol::schema::v2 as acp;
+use agent_client_protocol::v2::schema as acp;
 use agent_ui::{
     ThreadId, session_auto_import::SessionSource, thread_metadata_store::ThreadMetadataStore,
     thread_parent_store::ThreadParentStore,

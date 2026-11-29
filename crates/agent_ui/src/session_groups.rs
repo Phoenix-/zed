@@ -3,7 +3,7 @@
 use std::rc::{Rc, Weak};
 
 use acp_thread::{AgentSessionList, SessionAttributes, SessionGroup};
-use agent_client_protocol::schema::v2 as acp;
+use agent_client_protocol::v2::schema as acp;
 use collections::{HashMap, HashSet};
 use gpui::{App, AppContext as _, Context, Entity, Global};
 use remote::RemoteConnectionOptions;

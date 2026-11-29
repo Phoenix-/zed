@@ -1,13 +1,13 @@
 use acp_thread::{
-    AcpThread, AgentThreadEntry, MessageIdentity, SessionMessage, ToolCall, ToolCallContent,
+    AcpThread, AgentThreadEntry, MessageIdentity, SessionMessage, SessionMessageSide, ToolCall,
     ToolCallStatus,
 };
-use agent_client_protocol::schema::v2 as acp_v2;
+use agent_client_protocol::v2::schema as acp_v2;
 use collections::HashSet;
 use gpui::{App, Entity, SharedString};
 use std::{fmt, ops::Range};
 
-use super::thread_view::{SessionMessageSide, session_message_side, subagent_label};
+use super::thread_view::subagent_label;
 
 /// Native subagent tool calls report a user cancellation as output with this text.
 const USER_CANCELED_OUTPUT: &str = "User canceled";
@@ -20,6 +20,8 @@ pub(crate) enum SubagentCardId {
     ToolCall(acp_v2::ToolCallId),
     /// A child session announced by the ACP agent.
     AcpSession(acp_v2::SessionId),
+    /// A follow-up message with its own slice of the child's transcript.
+    SessionMessage(acp_v2::MessageId),
 }
 
 impl fmt::Display for SubagentCardId {
@@ -27,42 +29,82 @@ impl fmt::Display for SubagentCardId {
         match self {
             Self::ToolCall(id) => write!(f, "tool-call-{id}"),
             Self::AcpSession(id) => write!(f, "acp-session-{id}"),
+            Self::SessionMessage(id) => write!(f, "session-message-{id}"),
         }
     }
 }
 
-/// The subagent whose card a session message in `thread` is drawn as, in place of its
-/// message row. The message must be the first that `thread` sent to one of its own
-/// subagents. Later messages to the same subagent stay message rows, because nothing yet
-/// links each message to its part of the subagent's transcript or to its outcome, so one
-/// card covers the whole subagent.
+/// A session message that an ACP parent sent to one of its own subagents, drawn as a
+/// subagent card in place of its message row.
+pub(crate) struct AcpSubagentCard {
+    pub id: SubagentCardId,
+    pub subagent: Entity<AcpThread>,
+    /// The subagent entries for this message; `None` covers the whole subagent.
+    pub entries: Option<SubagentEntries>,
+}
+
+/// The subagent card that a session message in `thread` is drawn as, if any.
+///
+/// A message linked to the subagent's view of it gets a card for its part of the
+/// subagent's transcript: from that view up to the next message from `thread`. Without a
+/// link, only the first message to a subagent gets a card, which covers the whole subagent,
+/// and later ones stay message rows.
 pub(crate) fn acp_subagent_card(
     thread: &AcpThread,
     entry_ix: usize,
     message: &SessionMessage,
-) -> Option<(SubagentCardId, Entity<AcpThread>)> {
-    let recipient = card_recipient(message, thread.session_id())?;
+    cx: &App,
+) -> Option<AcpSubagentCard> {
+    let own_session_id = thread.session_id();
+    let recipient = card_recipient(message, own_session_id)?;
     let subagent = thread.subagent(recipient)?.clone();
+    let MessageIdentity::Keyed(message_id) = &message.identity else {
+        return None;
+    };
     let sent_earlier = thread.entries().get(..entry_ix)?.iter().any(|entry| {
         matches!(entry, AgentThreadEntry::SessionMessage(earlier)
-            if card_recipient(earlier, thread.session_id()) == Some(recipient))
+            if card_recipient(earlier, own_session_id) == Some(recipient))
     });
-    (!sent_earlier).then(|| (SubagentCardId::AcpSession(recipient.clone()), subagent))
-}
+    let id = if sent_earlier {
+        SubagentCardId::SessionMessage(message_id.clone())
+    } else {
+        SubagentCardId::AcpSession(recipient.clone())
+    };
 
-pub(crate) fn acp_subagents_without_message(
-    thread: &AcpThread,
-    cx: &App,
-) -> Vec<Entity<AcpThread>> {
-    let mut subagents = thread
-        .subagents()
-        .filter(|subagent| subagent.read(cx).subagent_association().is_some())
-        .cloned()
-        .collect::<Vec<_>>();
-    if subagents.is_empty() {
-        return subagents;
+    let subagent_thread = subagent.read(cx);
+    if let Some(start) = subagent_thread.linked_session_message(message, own_session_id) {
+        let next_message_ix = subagent_thread
+            .entries()
+            .iter()
+            .enumerate()
+            .skip(start + 1)
+            .find_map(|(ix, entry)| {
+                matches!(
+                    entry,
+                    AgentThreadEntry::SessionMessage(later)
+                        if later.side(recipient)
+                            == SessionMessageSide::Incoming { sender: Some(own_session_id) }
+                )
+                .then_some(ix)
+            });
+        return Some(AcpSubagentCard {
+            id,
+            subagent,
+            entries: Some(SubagentEntries {
+                start,
+                end: next_message_ix.map(|next_message_ix| next_message_ix - 1),
+            }),
+        });
     }
 
+    (!sent_earlier).then_some(AcpSubagentCard {
+        id,
+        subagent,
+        entries: None,
+    })
+}
+
+pub(crate) fn acp_subagents_without_message(thread: &AcpThread, cx: &App) -> Vec<AcpSubagentCard> {
     let recipients = thread
         .entries()
         .iter()
@@ -73,15 +115,25 @@ pub(crate) fn acp_subagents_without_message(
             _ => None,
         })
         .collect::<HashSet<_>>();
-    subagents.retain(|subagent| !recipients.contains(subagent.read(cx).session_id()));
-    subagents
+    thread
+        .subagents()
+        .filter_map(|subagent| {
+            let child = subagent.read(cx);
+            (child.subagent_association().is_some() && !recipients.contains(child.session_id()))
+                .then(|| AcpSubagentCard {
+                    id: SubagentCardId::AcpSession(child.session_id().clone()),
+                    subagent: subagent.clone(),
+                    entries: None,
+                })
+        })
+        .collect()
 }
 
 fn card_recipient<'a>(
     message: &'a SessionMessage,
     own_session_id: &acp_v2::SessionId,
 ) -> Option<&'a acp_v2::SessionId> {
-    match session_message_side(message, own_session_id) {
+    match message.side(own_session_id) {
         SessionMessageSide::Outgoing { recipient }
             if matches!(message.identity, MessageIdentity::Keyed(_)) =>
         {
@@ -97,14 +149,15 @@ pub(crate) enum SubagentStatus {
     Completed,
     Failed,
     Canceled,
+    /// Foreground work has stopped, but the agent hasn't reported a known outcome.
+    Idle,
     /// An ACP subagent that has reported no state yet, or reported that its state is unknown.
     Unknown,
 }
 
 impl SubagentStatus {
     /// An ACP subagent's status from the state it last reported, with the error to show for a
-    /// failure. Idle with no stop reason, or with one this version does not know, is a normal
-    /// end, as it is for any ACP session.
+    /// failure. Only an explicit successful stop reason warrants a success indicator.
     pub(crate) fn from_reported_state(
         state: Option<&acp_v2::StateUpdate>,
     ) -> (Self, Option<SharedString>) {
@@ -116,6 +169,7 @@ impl SubagentStatus {
                 (Self::Running, None)
             }
             acp_v2::StateUpdate::Idle(idle) => match &idle.stop_reason {
+                Some(acp_v2::StopReason::EndTurn) => (Self::Completed, None),
                 Some(acp_v2::StopReason::Cancelled) => (Self::Canceled, None),
                 Some(acp_v2::StopReason::Error(error)) => (
                     Self::Failed,
@@ -138,7 +192,7 @@ impl SubagentStatus {
                     Self::Failed,
                     Some("The subagent's model refused to continue.".into()),
                 ),
-                _ => (Self::Completed, None),
+                _ => (Self::Idle, None),
             },
             _ => (Self::Unknown, None),
         }
@@ -148,6 +202,7 @@ impl SubagentStatus {
         match tool_call.status() {
             ToolCallStatus::Pending
             | ToolCallStatus::InProgress
+            | ToolCallStatus::Paused
             | ToolCallStatus::WaitingForConfirmation => Self::Running,
             _ if has_user_canceled_output(tool_call, cx) => Self::Canceled,
             ToolCallStatus::Canceled => Self::Canceled,
@@ -206,10 +261,76 @@ impl SubagentCardState {
         }
     }
 
-    /// Builds the card for an ACP subagent. Without a link from the parent's message to the
-    /// subagent's entries, the card covers the subagent's whole transcript.
-    pub(crate) fn from_acp_subagent(thread: &AcpThread) -> Self {
-        let (status, error) = SubagentStatus::from_reported_state(thread.foreground_state());
+    /// Builds the card for a subagent tool call. Once the call has finished, a subagent that
+    /// recorded an outcome for the call's run (as native subagents do) shows that outcome.
+    /// Calls saved before outcomes were recorded, and subagents of agents that don't report
+    /// state, show the tool call's status.
+    ///
+    /// Retrying the subagent from its own view continues the call's run past the end recorded
+    /// when the call finished, up to the next message sent to the subagent, so the card covers
+    /// the retry's entries and shows its state.
+    pub(crate) fn for_subagent_tool_call(
+        tool_call: &ToolCall,
+        subagent: Option<&AcpThread>,
+        cx: &App,
+    ) -> Self {
+        let card = Self::from_tool_call(tool_call, cx);
+        let Some(SubagentEntries {
+            start,
+            end: Some(end),
+        }) = card.entries
+        else {
+            return card;
+        };
+        let Some(subagent) = subagent.filter(|subagent| subagent.subagent_association().is_some())
+        else {
+            return card;
+        };
+        let next_run_start = subagent
+            .entries()
+            .iter()
+            .enumerate()
+            .skip(end + 1)
+            .find_map(|(ix, entry)| {
+                matches!(entry, AgentThreadEntry::UserMessage(_)).then_some(ix)
+            });
+        let end = next_run_start
+            .unwrap_or(subagent.entries().len())
+            .saturating_sub(1)
+            .max(end);
+        let retry_state = subagent
+            .foreground_state()
+            .filter(|_| next_run_start.is_none() && subagent.foreground_activity().is_active());
+        let Some(outcome) = retry_state.or_else(|| subagent.subagent_outcome_between(start, end))
+        else {
+            return card;
+        };
+        let (status, error) = SubagentStatus::from_reported_state(Some(outcome));
+        let can_cancel = subagent
+            .subagent_association()
+            .is_some_and(|association| association.can_cancel);
+        Self {
+            status,
+            error,
+            can_stop: status == SubagentStatus::Running && can_cancel,
+            entries: Some(SubagentEntries {
+                start,
+                end: Some(end),
+            }),
+            ..card
+        }
+    }
+
+    /// Builds the card for an ACP subagent, covering `entries` of its transcript or all of
+    /// it. The subagent reports one state for all its work, so a card for an earlier message
+    /// shows the first outcome the subagent reported after receiving it. Until then, that
+    /// work continues alongside the later message's, and the card shows the current state.
+    pub(crate) fn from_acp_subagent(thread: &AcpThread, entries: Option<SubagentEntries>) -> Self {
+        let earlier_outcome = entries
+            .filter(|entries| entries.end.is_some())
+            .and_then(|entries| thread.subagent_outcome_after(entries.start));
+        let (status, error) =
+            SubagentStatus::from_reported_state(earlier_outcome.or(thread.foreground_state()));
         let can_cancel = thread
             .subagent_association()
             .is_some_and(|association| association.can_cancel);
@@ -219,7 +340,7 @@ impl SubagentCardState {
             status,
             error,
             can_stop: status == SubagentStatus::Running && can_cancel,
-            entries: None,
+            entries,
         }
     }
 
@@ -233,10 +354,19 @@ impl SubagentCardState {
         title.unwrap_or_else(|| match self.status {
             SubagentStatus::Canceled => "Subagent Canceled".into(),
             SubagentStatus::Failed => "Subagent Failed".into(),
-            SubagentStatus::Running | SubagentStatus::Completed | SubagentStatus::Unknown => {
-                "Spawning Agent…".into()
-            }
+            SubagentStatus::Running
+            | SubagentStatus::Completed
+            | SubagentStatus::Unknown
+            | SubagentStatus::Idle => "Spawning Agent…".into(),
         })
+    }
+
+    /// The subagent entry that full screen should open at: the start of this card's part
+    /// once its work has stopped, or `None` while it runs, so the subagent's view keeps
+    /// following its latest entries.
+    pub(crate) fn fullscreen_entry(&self) -> Option<usize> {
+        (self.status != SubagentStatus::Running)
+            .then(|| self.entries.map_or(0, |entries| entries.start))
     }
 
     /// The last `max_entries` of the entries this card covers.
@@ -257,12 +387,10 @@ impl SubagentCardState {
 }
 
 fn has_user_canceled_output(tool_call: &ToolCall, cx: &App) -> bool {
-    tool_call.content().iter().any(|content| match content {
-        ToolCallContent::ContentBlock { block, .. } => {
-            block.text_content(cx) == Some(USER_CANCELED_OUTPUT)
-        }
-        _ => false,
-    })
+    tool_call
+        .content()
+        .iter()
+        .any(|content| content.text_content(cx) == Some(USER_CANCELED_OUTPUT))
 }
 
 fn tool_call_error(tool_call: &ToolCall, cx: &App) -> Option<SharedString> {
@@ -270,10 +398,7 @@ fn tool_call_error(tool_call: &ToolCall, cx: &App) -> Option<SharedString> {
         return None;
     }
     tool_call.content().iter().find_map(|content| {
-        let ToolCallContent::ContentBlock { block, .. } = content else {
-            return None;
-        };
-        block
+        content
             .text_content(cx)
             .filter(|text| !text.is_empty() && *text != USER_CANCELED_OUTPUT)
             .map(SharedString::from)
@@ -367,7 +492,14 @@ mod tests {
                 SubagentStatus::Unknown,
                 None,
             ),
-            (Some(idle(None)), SubagentStatus::Completed, None),
+            (Some(idle(None)), SubagentStatus::Idle, None),
+            (
+                Some(idle(Some(acp_v2::StopReason::Other(
+                    acp_v2::OtherStopReason::new("_custom", Default::default()),
+                )))),
+                SubagentStatus::Idle,
+                None,
+            ),
             (
                 Some(idle(Some(acp_v2::StopReason::EndTurn))),
                 SubagentStatus::Completed,
@@ -401,6 +533,27 @@ mod tests {
             let (status, error) = SubagentStatus::from_reported_state(state.as_ref());
             assert_eq!(status, expected_status, "{state:?}");
             assert_eq!(error.as_deref(), expected_error, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn fullscreen_opens_a_stopped_card_at_the_start_of_its_part() {
+        let part = Some(SubagentEntries {
+            start: 4,
+            end: Some(6),
+        });
+        assert_eq!(
+            card(None, SubagentStatus::Running, part).fullscreen_entry(),
+            None
+        );
+        for status in [
+            SubagentStatus::Completed,
+            SubagentStatus::Canceled,
+            SubagentStatus::Failed,
+            SubagentStatus::Unknown,
+        ] {
+            assert_eq!(card(None, status, part).fullscreen_entry(), Some(4));
+            assert_eq!(card(None, status, None).fullscreen_entry(), Some(0));
         }
     }
 

@@ -10,7 +10,7 @@
 //! `session_info_update` notifications; the latter also keep the session list's
 //! marks in step. A standard field would replace that function alone.
 
-use agent_client_protocol::schema::v2 as acp;
+use agent_client_protocol::v2::schema as acp;
 use gpui::SharedString;
 
 /// Key whose value, `"full"` or `"read-only"`, is the session's interactivity. The

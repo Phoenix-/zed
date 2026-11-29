@@ -8,7 +8,7 @@
 //! listed session without the key is free. A session info update that reports the
 //! session's interactivity updates its mark as well.
 
-use agent_client_protocol::schema::v2 as acp;
+use agent_client_protocol::v2::schema as acp;
 use collections::{HashMap, HashSet};
 use gpui::{App, AppContext as _, Context, Entity, Global, SharedString};
 

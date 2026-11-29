@@ -4,7 +4,7 @@
 //! `_meta` and as live `_gorynych/session_state` notifications. Revisions increase
 //! within an epoch; the epoch identifies the conductor process that reported them.
 
-use agent_client_protocol::schema::v2 as acp_v2;
+use agent_client_protocol::v2::schema as acp_v2;
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 

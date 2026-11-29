@@ -370,7 +370,7 @@ pub struct AgentSettingsContent {
     pub terminal_init_command: Option<String>,
     /// How thinking blocks should be displayed by default in the agent panel.
     ///
-    /// Default: automatic
+    /// Default: auto
     pub thinking_display: Option<ThinkingBlockDisplay>,
     /// Whether clicking the stop button on a running terminal tool should also cancel the agent's generation.
     /// Note that this only applies to the stop button, not to ctrl+c inside the terminal.
@@ -394,6 +394,12 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub show_merge_conflict_indicator: Option<bool>,
+    /// Whether to automatically generate a title for Zed Agent threads using the
+    /// summary model. When disabled, titles are only created when manually
+    /// requested (e.g. via the thread's "Regenerate Thread Title" action).
+    ///
+    /// Default: true
+    pub auto_generate_thread_titles: Option<bool>,
     /// Per-tool permission rules for granular control over which tool actions
     /// require confirmation.
     ///
@@ -453,6 +459,16 @@ impl AgentSettingsContent {
         });
     }
 
+    pub fn set_commit_message_model(&mut self, provider: String, model: String) {
+        self.commit_message_model = Some(LanguageModelSelection {
+            provider: provider.into(),
+            model,
+            enable_thinking: false,
+            effort: None,
+            speed: None,
+        });
+    }
+
     pub fn set_profile(&mut self, profile_id: Arc<str>) {
         self.default_profile = Some(profile_id);
     }
@@ -485,6 +501,19 @@ impl AgentSettingsContent {
             .find(|m| m.provider.0 == provider && m.model == model)
         {
             f(entry);
+        }
+    }
+
+    pub fn update_default_model<F>(&mut self, provider: &str, model: &str, f: F)
+    where
+        F: FnOnce(&mut LanguageModelSelection),
+    {
+        if let Some(default_model) = self
+            .default_model
+            .as_mut()
+            .filter(|m| m.provider.0 == provider && m.model == model)
+        {
+            f(default_model);
         }
     }
 
@@ -932,10 +961,6 @@ pub struct GrantedWritePathContent {
     /// The canonical, symlink-resolved target established when the grant was
     /// approved. Absent for a bare-string entry.
     pub resolved: Option<PathBuf>,
-    /// Windows/WSL only: whether the canonical target lives on a Windows-hosted
-    /// (DrvFs) filesystem, whose sandbox-integrity guarantees are weaker. Absent
-    /// (false) on other platforms and for bare-string entries.
-    pub on_windows_fs: bool,
 }
 
 impl GrantedWritePathContent {
@@ -952,14 +977,9 @@ impl Serialize for GrantedWritePathContent {
             None => self.requested.serialize(serializer),
             Some(resolved) => {
                 use serde::ser::SerializeStruct as _;
-                let field_count = if self.on_windows_fs { 3 } else { 2 };
-                let mut state =
-                    serializer.serialize_struct("GrantedWritePathContent", field_count)?;
+                let mut state = serializer.serialize_struct("GrantedWritePathContent", 2)?;
                 state.serialize_field("requested", &self.requested)?;
                 state.serialize_field("resolved", resolved)?;
-                if self.on_windows_fs {
-                    state.serialize_field("on_windows_fs", &self.on_windows_fs)?;
-                }
                 state.end()
             }
         }
@@ -973,8 +993,6 @@ impl<'de> Deserialize<'de> for GrantedWritePathContent {
             requested: PathBuf,
             #[serde(default)]
             resolved: Option<PathBuf>,
-            #[serde(default)]
-            on_windows_fs: bool,
         }
 
         #[derive(Deserialize)]
@@ -988,16 +1006,13 @@ impl<'de> Deserialize<'de> for GrantedWritePathContent {
             StringOrObject::String(requested) => Self {
                 requested,
                 resolved: None,
-                on_windows_fs: false,
             },
             StringOrObject::Object(Object {
                 requested,
                 resolved,
-                on_windows_fs,
             }) => Self {
                 requested,
                 resolved,
-                on_windows_fs,
             },
         })
     }
@@ -1016,8 +1031,7 @@ impl JsonSchema for GrantedWritePathContent {
                     "type": "object",
                         "properties": {
                         "requested": { "type": "string" },
-                        "resolved": { "type": ["string", "null"] },
-                        "on_windows_fs": { "type": "boolean" }
+                        "resolved": { "type": ["string", "null"] }
                     },
                     "required": ["requested"]
                 }
@@ -1048,9 +1062,9 @@ pub struct SandboxPermissionsContent {
     /// Whether to persistently run agent terminal commands outside the OS
     /// sandbox. This is the model-facing "off switch": when true, the sandboxed
     /// terminal tool is not exposed and the system prompt omits the sandbox
-    /// section, so the model uses the plain `terminal` tool. On Windows, WSL
-    /// sandbox setup is skipped. Distinct from the model-requested
-    /// `unsandboxed: true` escape approved "once" or "for this thread".
+    /// section, so the model uses the plain `terminal` tool. Distinct from the
+    /// model-requested `unsandboxed: true` escape approved "once" or "for this
+    /// thread".
     /// Default: false
     pub allow_unsandboxed: Option<bool>,
 
@@ -1070,14 +1084,6 @@ pub struct SandboxPermissionsContent {
     /// the request can be allowed.
     /// Default: true
     pub warn_confusable_unicode: Option<bool>,
-
-    /// Whether to warn (Windows/WSL only) when a sandbox grant targets a file on
-    /// a Windows-hosted (DrvFs) filesystem. Such grants are enforced inside WSL
-    /// via a translated path, and their sandbox-integrity guarantees are weaker
-    /// than a distro-native filesystem. When enabled, such grants show a warning
-    /// that must be acknowledged before the command runs.
-    /// Default: true
-    pub warn_ntfs_grants: Option<bool>,
 }
 
 #[with_fallible_options]
@@ -1154,7 +1160,9 @@ pub enum ToolPermissionMode {
     Allow,
     /// Auto-reject with an error.
     Deny,
-    /// Always prompt for confirmation (default behavior).
+    /// Prompt for confirmation (default behavior).
+    /// The `edit_file` and `write_file` tools don't prompt for files inside
+    /// the project unless an `always_confirm` pattern matches.
     #[default]
     Confirm,
 }
@@ -1223,6 +1231,34 @@ mod tests {
         let tool_permissions = settings.tool_permissions.as_ref().unwrap();
         let terminal_rules = tool_permissions.tools.get("terminal").unwrap();
         assert_eq!(terminal_rules.default, Some(ToolPermissionMode::Allow));
+    }
+
+    #[test]
+    fn test_update_default_model_only_updates_matching_model() {
+        let mut settings = AgentSettingsContent::default();
+        settings.set_model(LanguageModelSelection {
+            provider: LanguageModelProviderSetting("anthropic".into()),
+            model: "model-a".into(),
+            enable_thinking: false,
+            effort: Some("low".into()),
+            speed: None,
+        });
+
+        settings.update_default_model("anthropic", "model-b", |default_model| {
+            default_model.effort = Some("high".into())
+        });
+        assert_eq!(
+            settings.default_model.as_ref().unwrap().effort.as_deref(),
+            Some("low")
+        );
+
+        settings.update_default_model("anthropic", "model-a", |default_model| {
+            default_model.effort = Some("high".into())
+        });
+        assert_eq!(
+            settings.default_model.as_ref().unwrap().effort.as_deref(),
+            Some("high")
+        );
     }
 
     #[test]
@@ -1404,7 +1440,6 @@ mod tests {
         settings.add_sandbox_write_path(GrantedWritePathContent {
             requested: PathBuf::from("/tmp/build"),
             resolved: None,
-            on_windows_fs: false,
         });
 
         let sandbox_permissions = settings.sandbox_permissions.as_ref().unwrap();
@@ -1430,7 +1465,6 @@ mod tests {
             &[GrantedWritePathContent {
                 requested: PathBuf::from("/tmp/build"),
                 resolved: None,
-                on_windows_fs: false,
             }]
         );
     }
@@ -1442,17 +1476,14 @@ mod tests {
         settings.add_sandbox_write_path(GrantedWritePathContent {
             requested: PathBuf::from("/tmp/build/cache"),
             resolved: None,
-            on_windows_fs: false,
         });
         settings.add_sandbox_write_path(GrantedWritePathContent {
             requested: PathBuf::from("/tmp/build"),
             resolved: None,
-            on_windows_fs: false,
         });
         settings.add_sandbox_write_path(GrantedWritePathContent {
             requested: PathBuf::from("/tmp/build/output"),
             resolved: None,
-            on_windows_fs: false,
         });
 
         let write_paths = settings
@@ -1469,7 +1500,6 @@ mod tests {
             &[GrantedWritePathContent {
                 requested: PathBuf::from("/tmp/build"),
                 resolved: None,
-                on_windows_fs: false,
             }]
         );
     }
@@ -1483,7 +1513,6 @@ mod tests {
             GrantedWritePathContent {
                 requested: PathBuf::from("/tmp/x"),
                 resolved: None,
-                on_windows_fs: false,
             }
         );
 
@@ -1496,7 +1525,6 @@ mod tests {
             GrantedWritePathContent {
                 requested: PathBuf::from("/tmp/x"),
                 resolved: Some(PathBuf::from("/tmp/real")),
-                on_windows_fs: false,
             }
         );
 
@@ -1508,7 +1536,6 @@ mod tests {
             GrantedWritePathContent {
                 requested: PathBuf::from("/tmp/x"),
                 resolved: None,
-                on_windows_fs: false,
             }
         );
     }
@@ -1520,7 +1547,6 @@ mod tests {
         let bare = GrantedWritePathContent {
             requested: PathBuf::from("/tmp/x"),
             resolved: None,
-            on_windows_fs: false,
         };
         assert_eq!(
             serde_json::to_value(&bare).unwrap(),
@@ -1531,7 +1557,6 @@ mod tests {
         let resolved = GrantedWritePathContent {
             requested: PathBuf::from("/tmp/x"),
             resolved: Some(PathBuf::from("/tmp/real")),
-            on_windows_fs: false,
         };
         assert_eq!(
             serde_json::to_value(&resolved).unwrap(),

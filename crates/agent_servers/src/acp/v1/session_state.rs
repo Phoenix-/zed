@@ -9,10 +9,7 @@ use acp_thread::{
     SESSION_STATE_META_KEY, SESSION_STATE_NOTIFICATION_METHOD, SessionStateReconciler,
     SessionStateSnapshot,
 };
-use agent_client_protocol::{
-    UntypedMessage,
-    schema::{v1 as acp, v2 as acp_v2},
-};
+use agent_client_protocol::{UntypedMessage, v1::schema as acp, v2::schema as acp_v2};
 use collections::HashMap;
 use gpui::AsyncApp;
 use serde_json::Value;
