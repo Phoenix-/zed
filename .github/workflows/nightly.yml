@@ -52,6 +52,7 @@ jobs:
           $cmakeBin = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin'
           if (-not (Test-Path (Join-Path $cmakeBin 'cmake.exe'))) { throw "No CMake in $vs" }
           [IO.File]::AppendAllText($env:GITHUB_PATH, "$cargoBin`n$cmakeBin`n")
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "GORYNYCH_VS_INSTALL_PATH=$vs`n")
           # Installs the toolchain that rust-toolchain.toml names.
           $ErrorActionPreference = 'Continue'
           & (Join-Path $cargoBin 'rustup.exe') toolchain install
@@ -65,6 +66,12 @@ jobs:
       - name: Build
         run: |
           $ErrorActionPreference = 'Continue'
+          # Select the same x64 MSVC toolchain for Cargo and its native dependencies.
+          $devShell = Join-Path $env:GORYNYCH_VS_INSTALL_PATH 'Common7\Tools\Launch-VsDevShell.ps1'
+          & $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation -ErrorAction Stop
+          if (-not $env:VCToolsInstallDir -or -not (Test-Path -LiteralPath (Join-Path $env:VCToolsInstallDir 'lib\spectre\x64\libcmt.lib'))) {
+            throw "Install the x64 Spectre-mitigated libraries for the selected MSVC toolset: $env:VCToolsInstallDir"
+          }
           cargo build --profile release-fast -p zed -p cli -p auto_update_helper
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # The server for remote projects on Windows machines, built on its own
