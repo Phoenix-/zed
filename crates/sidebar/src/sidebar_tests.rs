@@ -3451,9 +3451,16 @@ async fn test_closing_last_agent_panel_terminal_restores_empty_header(cx: &mut T
             .expect("terminal should be visible in sidebar")
     });
     sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.hovered_thread_index = sidebar.contents.entries.iter().position(|entry| {
+            matches!(entry, ListEntry::Terminal(terminal) if terminal.metadata.terminal_id == terminal_id)
+        });
+        assert!(sidebar.hovered_thread_index.is_some());
         sidebar.close_terminal(&terminal_metadata, &terminal_workspace, window, cx);
     });
     cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.hovered_thread_index, None);
+    });
 
     panel.read_with(cx, |panel, cx| {
         assert!(!panel.has_terminal(terminal_id));

@@ -45,6 +45,10 @@ pub struct ThreadsSidebarSettingsContent {
     ///
     /// Default: true
     pub auto_open: Option<bool>,
+    /// Use a compact layout for inactive session items.
+    ///
+    /// Default: false
+    pub compact_session_items: Option<bool>,
     /// Where to position the threads sidebar.
     ///
     /// Default: left
@@ -439,6 +443,12 @@ impl AgentSettingsContent {
     pub fn set_threads_sidebar_auto_open(&mut self, auto_open: Option<bool>) {
         self.threads_sidebar_auto_open = None;
         self.threads_sidebar.get_or_insert_default().auto_open = auto_open;
+    }
+
+    pub fn set_threads_sidebar_compact_session_items(&mut self, compact: Option<bool>) {
+        self.threads_sidebar
+            .get_or_insert_default()
+            .compact_session_items = compact;
     }
 
     pub fn set_flexible_size(&mut self, flexible: bool) {

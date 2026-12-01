@@ -1197,6 +1197,8 @@
     "max_idle_retained_threads": 5,
     // Settings for the sidebar holding the agent panel and the list of agent threads.
     "threads_sidebar": {
+      // Use compact rows for inactive sessions.
+      "compact_session_items": false,
       // Where to position the Threads Sidebar. Can be 'left' or 'right'.
       "position": "left",
       // Default width of the Threads Sidebar.

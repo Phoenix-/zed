@@ -439,6 +439,14 @@ enum RenameTarget {
 }
 
 impl RenameTarget {
+    fn identity(entry: &ListEntry) -> Option<Self> {
+        match entry {
+            ListEntry::Thread(thread) => Some(Self::Thread(thread.metadata.thread_id)),
+            ListEntry::Terminal(terminal) => Some(Self::Terminal(terminal.metadata.terminal_id)),
+            _ => None,
+        }
+    }
+
     fn from_entry(entry: &ListEntry) -> Option<(Self, SharedString)> {
         match entry {
             ListEntry::Thread(thread) => Some((
@@ -968,6 +976,8 @@ pub struct Sidebar {
     filter_editor: Entity<Editor>,
     rename_editor: Entity<Editor>,
     list_state: ListState,
+    measured_active_entries: Vec<(usize, RenameTarget)>,
+    measured_compact: bool,
     contents: SidebarContents,
     /// The index of the list item that currently has the keyboard focus
     ///
@@ -1039,7 +1049,17 @@ impl Sidebar {
 
         let mut previous_default_width =
             AgentSettings::get_global(cx).threads_sidebar.default_width;
+        let mut previous_compact = AgentSettings::get_global(cx)
+            .threads_sidebar
+            .compact_session_items;
         cx.observe_global::<SettingsStore>(move |this, cx| {
+            let compact = AgentSettings::get_global(cx)
+                .threads_sidebar
+                .compact_session_items;
+            if previous_compact != compact {
+                previous_compact = compact;
+                cx.notify();
+            }
             let width = AgentSettings::get_global(cx).threads_sidebar.default_width;
             if previous_default_width != width {
                 previous_default_width = width;
@@ -1149,6 +1169,8 @@ impl Sidebar {
             filter_editor,
             rename_editor,
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)),
+            measured_active_entries: Vec::new(),
+            measured_compact: false,
             contents: SidebarContents::default(),
             selection: None,
             active_entry: None,
@@ -2901,8 +2923,20 @@ impl Sidebar {
         let had_notifications = self.has_notifications(cx);
         let previous_shapes: Vec<EntryShape> =
             self.entry_shapes(multi_workspace.read(cx)).collect();
+        let hovered_identity = self.hovered_thread_index.and_then(|index| {
+            self.contents
+                .entries
+                .get(index)
+                .and_then(RenameTarget::identity)
+        });
 
         self.rebuild_contents(cx);
+        self.hovered_thread_index = hovered_identity.and_then(|identity| {
+            self.contents
+                .entries
+                .iter()
+                .position(|entry| RenameTarget::identity(entry) == Some(identity))
+        });
         self.refresh_refilled_draft_times(cx);
         self.refresh_draft_editor_observations(cx);
 
@@ -7467,7 +7501,8 @@ impl Sidebar {
         let focus_handle = self.focus_handle.clone();
         let rename_title_editor = is_renaming.then(|| self.render_rename_title_editor(cx));
 
-        let id = SharedString::from(format!("thread-entry-{}", ix));
+        let thread_id_key = thread.metadata.thread_id.to_key_string();
+        let id = SharedString::from(format!("thread-entry-{thread_id_key}"));
 
         let color = cx.theme().colors();
         let sidebar_bg = color.panel_background;
@@ -7511,7 +7546,7 @@ impl Sidebar {
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         IconButton::new(
-                            ("thread-tree-disclosure", ix),
+                            SharedString::from(format!("thread-tree-disclosure-{thread_id_key}")),
                             if collapsed {
                                 IconName::ChevronRight
                             } else {
@@ -7570,6 +7605,12 @@ impl Sidebar {
             .when(thread.diff_stats.lines_removed > 0, |this| {
                 this.removed(thread.diff_stats.lines_removed as usize)
             })
+            .compact(
+                AgentSettings::get_global(cx)
+                    .threads_sidebar
+                    .compact_session_items
+                    && !is_active,
+            )
             .selected(is_selected)
             .focused(is_focused)
             .hovered(is_hovered)
@@ -7721,7 +7762,7 @@ impl Sidebar {
             return thread_item.into_any_element();
         };
 
-        let context_menu_id = SharedString::from(format!("thread-context-menu-{}", ix));
+        let context_menu_id = SharedString::from(format!("thread-context-menu-{thread_id_key}"));
         let sidebar = cx.weak_entity();
 
         let active_workspace = self.active_workspace(cx);
@@ -7951,6 +7992,12 @@ impl Sidebar {
             .timestamp(timestamp)
             .notified(terminal.has_notification)
             .highlight_positions(highlight_positions)
+            .compact(
+                AgentSettings::get_global(cx)
+                    .threads_sidebar
+                    .compact_session_items
+                    && !is_active,
+            )
             .selected(is_active)
             .focused(is_focused)
             .hovered(is_hovered)
@@ -8003,7 +8050,10 @@ impl Sidebar {
                 }
             }));
 
-        let context_menu_id = SharedString::from(format!("terminal-context-menu-{ix}"));
+        let context_menu_id = SharedString::from(format!(
+            "terminal-context-menu-{}",
+            terminal.metadata.terminal_id
+        ));
         let terminal_id = terminal.metadata.terminal_id;
         let rename_title = terminal.metadata.editable_title();
         let sidebar = cx.weak_entity();
@@ -9323,6 +9373,48 @@ impl Focusable for Sidebar {
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = AgentSettings::get_global(cx)
+            .threads_sidebar
+            .compact_session_items;
+        let active_entries: Vec<_> = if compact {
+            self.contents
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    self.active_entry
+                        .as_ref()
+                        .is_some_and(|active| active.matches_entry(entry))
+                        .then(|| RenameTarget::identity(entry).map(|identity| (index, identity)))
+                        .flatten()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if compact != self.measured_compact {
+            for (index, entry) in self.contents.entries.iter().enumerate() {
+                if RenameTarget::identity(entry).is_some() {
+                    self.list_state.remeasure_items(index..index + 1);
+                }
+            }
+        } else if compact && active_entries != self.measured_active_entries {
+            for (index, entry) in self.contents.entries.iter().enumerate() {
+                let identity = RenameTarget::identity(entry);
+                if active_entries
+                    .iter()
+                    .any(|(active_index, _)| *active_index == index)
+                    || self
+                        .measured_active_entries
+                        .iter()
+                        .any(|(_, previous)| Some(*previous) == identity)
+                {
+                    self.list_state.remeasure_items(index..index + 1);
+                }
+            }
+        }
+        self.measured_compact = compact;
+        self.measured_active_entries = active_entries;
         let _titlebar_height = ui::utils::platform_title_bar_height(window);
         let ui_font = theme_settings::setup_ui_font(window, cx);
         let sticky_header = self.render_sticky_header(window, cx);

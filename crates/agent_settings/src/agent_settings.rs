@@ -255,6 +255,7 @@ pub struct AgentSettings {
 
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadsSidebarSettings {
+    pub compact_session_items: bool,
     pub auto_open: bool,
     pub position: SidebarDockPosition,
     pub default_width: Pixels,
@@ -770,6 +771,7 @@ impl Settings for AgentSettings {
             dock: agent.dock.unwrap(),
             max_idle_retained_threads: agent.max_idle_retained_threads.unwrap(),
             threads_sidebar: ThreadsSidebarSettings {
+                compact_session_items: threads_sidebar.compact_session_items.unwrap(),
                 auto_open: threads_sidebar.auto_open.unwrap(),
                 position: threads_sidebar.position.unwrap(),
                 // Clamped once here so that every reader gets a width the sidebar can
