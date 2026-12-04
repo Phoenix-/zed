@@ -14165,15 +14165,18 @@ pub(crate) mod tests {
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         let tool_id = acp_v2::ToolCallId::new("execute-text-disclosure");
-        let command_output = "# Files\n\nPath    Count\n----    -----\n[cache]     5";
+        let command_output = "```sh\necho hello\n```";
         thread.update(cx, |thread, cx| {
             thread
                 .handle_session_update(
                     acp_v1::SessionUpdate::ToolCall(
-                        acp_v1::ToolCall::new("execute-text-disclosure", "echo hello\necho second")
-                            .kind(acp_v1::ToolKind::Execute)
-                            .status(acp_v1::ToolCallStatus::InProgress)
-                            .content(vec![command_output.into()]),
+                        acp_v1::ToolCall::new(
+                            "execute-text-disclosure",
+                            "echo **hello**\necho second",
+                        )
+                        .kind(acp_v1::ToolKind::Execute)
+                        .status(acp_v1::ToolCallStatus::InProgress)
+                        .content(vec![command_output.into()]),
                     ),
                     cx,
                 )
@@ -14219,14 +14222,31 @@ pub(crate) mod tests {
             .expect("command status");
         assert_eq!(copy.center().y, disclosure.center().y);
         assert_eq!(disclosure.center().y, status.center().y);
-        let output = thread.read_with(cx, |thread, _| {
+        let (output, label) = thread.read_with(cx, |thread, _| {
             let (_, call) = thread.tool_call(&tool_id).expect("tool call");
-            call.content()[0].markdown().expect("text output").clone()
+            (
+                call.content()[0].markdown().expect("text output").clone(),
+                call.label.clone(),
+            )
         });
-        let rendered = markdown::MarkdownElement::rendered_text(output, cx, |window, cx| {
-            MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx)
+        output.read_with(cx, |output, _| {
+            assert!(
+                output
+                    .parsed_markdown()
+                    .events
+                    .iter()
+                    .any(|(_, event)| matches!(
+                        event,
+                        markdown::parser::MarkdownEvent::Start(
+                            markdown::parser::MarkdownTag::CodeBlock { .. }
+                        )
+                    ))
+            );
         });
-        assert_eq!(rendered, command_output);
+        assert_eq!(
+            label.read_with(cx, |label, _| label.source().to_string()),
+            "echo **hello**\necho second"
+        );
         let bounds = cx
             .debug_bounds("command-card-disclosure-0")
             .expect("visible disclosure");

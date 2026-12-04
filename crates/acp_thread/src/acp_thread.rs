@@ -1836,16 +1836,6 @@ impl ToolCall {
         let command_output = self.kind() == &acp_v2::ToolKind::Execute;
         if !self.structured_content.is_empty() {
             self.raw_output_content = None;
-            for content in &self.structured_content {
-                if let ToolCallContent::ContentBlock { block, .. } = content
-                    && let Some(acp_v2::ContentBlock::Text(_)) = &block.source
-                    && let Some(markdown) = block.markdown()
-                {
-                    markdown.update(cx, |markdown, cx| {
-                        markdown.set_parse_links_only(command_output, cx);
-                    });
-                }
-            }
             return;
         }
         let Some(text) = self.raw_output.as_ref().and_then(raw_output_text) else {
