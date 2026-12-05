@@ -11615,6 +11615,15 @@ mod tests {
                     reused.read(cx).command().read(cx).source(),
                     "```\nactual command\n```"
                 );
+                assert_eq!(
+                    reused
+                        .read(cx)
+                        .reported_command_label()
+                        .expect("reported command")
+                        .read(cx)
+                        .source(),
+                    "actual command"
+                );
                 assert!(lower.read(cx).get_content().contains("early"));
                 let (_, tool) = thread.tool_call(&tool_id).expect("tool");
                 assert_eq!(tool.label.read(cx).source(), "New caption");

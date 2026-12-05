@@ -423,6 +423,18 @@ fn terminal_heading<'a>(title: Option<&'a str>, command: Option<&str>) -> Option
     title.filter(|title| command.is_some_and(|command| command != *title))
 }
 
+fn hide_terminal_command(is_expanded: bool, needs_confirmation: bool, has_heading: bool) -> bool {
+    !is_expanded && !needs_confirmation && has_heading
+}
+
+fn terminal_command_label<'a>(
+    heading: Option<&str>,
+    reported_label: Option<&'a Entity<Markdown>>,
+    tool_label: &'a Entity<Markdown>,
+) -> &'a Entity<Markdown> {
+    heading.and(reported_label).unwrap_or(tool_label)
+}
+
 fn command_preview_text(command: &str) -> String {
     match command.split_once('\n') {
         Some((first, _)) => format!("{}…", strip_line_ending(first)),
@@ -10055,16 +10067,17 @@ impl ThreadView {
             .is_tool_call_expanded(&tool_call.id);
         let reported_command = terminal_data
             .display_state()
-            .and_then(|state| state.command());
+            .and_then(|state| state.reported_command());
         let heading = terminal_heading(tool_call.title(), reported_command);
         let command_element = self.render_collapsible_command(
             header_group.clone(),
             !is_expanded && !needs_confirmation && heading.is_none(),
-            if reported_command.is_some() {
-                terminal_data.command().clone()
-            } else {
-                tool_call.label.clone()
-            },
+            terminal_command_label(
+                heading,
+                terminal_data.reported_command_label(),
+                &tool_call.label,
+            )
+            .clone(),
             None,
             window,
             cx,
@@ -10156,7 +10169,11 @@ impl ThreadView {
         })
         .command_slot(command_element)
         .show_command_in_row(!is_expanded && !needs_confirmation && heading.is_none())
-        .hide_command(!is_expanded && heading.is_some());
+        .hide_command(hide_terminal_command(
+            is_expanded,
+            needs_confirmation,
+            heading.is_some(),
+        ));
 
         v_flex()
             .when(layout == ToolCallLayout::Standalone, |this| {
@@ -15433,6 +15450,59 @@ mod tests {
         );
         assert_eq!(super::terminal_heading(Some("ls"), Some("ls")), None);
         assert_eq!(super::terminal_heading(Some("ls"), None), None);
+    }
+
+    #[test]
+    fn terminal_command_is_visible_during_confirmation() {
+        assert!(!super::hide_terminal_command(false, true, true));
+        assert!(super::hide_terminal_command(false, false, true));
+        assert!(!super::hide_terminal_command(true, false, true));
+    }
+
+    #[gpui::test]
+    fn terminal_command_uses_current_label_when_no_distinct_report(cx: &mut gpui::TestAppContext) {
+        let current = cx.new(|cx| Markdown::new_text("Updated title".into(), cx));
+        let reported = cx.new(|cx| Markdown::new_text("Updated title".into(), cx));
+        let heading = terminal_heading(Some("Updated title"), Some("Updated title"));
+        assert_eq!(
+            terminal_command_label(heading, Some(&reported), &current),
+            &current
+        );
+        let legacy_heading = terminal_heading(Some("Updated title"), None);
+        assert_eq!(
+            terminal_command_label(legacy_heading, None, &current),
+            &current
+        );
+        let heading = terminal_heading(Some("Description"), Some("ls"));
+        assert_eq!(
+            terminal_command_label(heading, Some(&reported), &current),
+            &reported
+        );
+    }
+
+    #[gpui::test]
+    fn terminal_approval_renders_command(cx: &mut gpui::TestAppContext) {
+        struct ApprovalHeader;
+        impl gpui::Render for ApprovalHeader {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                TerminalToolHeader::new("approval", "approval", "/project", false)
+                    .heading(Some("Count files".into()))
+                    .command_slot(
+                        div()
+                            .debug_selector(|| "approval-command".into())
+                            .child("ls -la"),
+                    )
+                    .hide_command(hide_terminal_command(false, true, true))
+            }
+        }
+        crate::test_support::init_test(cx);
+        let (_, cx) = cx.add_window_view(|_, _| ApprovalHeader);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("approval-command").is_some());
     }
     use super::*;
     use acp_thread::MessageContent;

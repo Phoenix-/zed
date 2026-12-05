@@ -395,6 +395,7 @@ pub(crate) async fn prepare_sandbox_wrap(
 pub struct Terminal {
     id: acp_v2::TerminalId,
     command: Entity<Markdown>,
+    reported_command_label: Option<Entity<Markdown>>,
     working_dir: Option<PathBuf>,
     terminal: Entity<terminal::Terminal>,
     started_at: Instant,
@@ -437,6 +438,13 @@ enum DisplayCommand {
 }
 
 impl DisplayTerminalState {
+    pub fn reported_command(&self) -> Option<&str> {
+        match &self.command {
+            DisplayCommand::Reported(Some(command)) => Some(command),
+            _ => None,
+        }
+    }
+
     pub fn command(&self) -> Option<&str> {
         match &self.command {
             DisplayCommand::LegacyCaption(command) | DisplayCommand::Reported(Some(command)) => {
@@ -531,6 +539,7 @@ impl Terminal {
                     cx,
                 )
             }),
+            reported_command_label: None,
             working_dir,
             terminal,
             started_at: Instant::now(),
@@ -588,6 +597,7 @@ impl Terminal {
                     cx,
                 )
             }),
+            reported_command_label: None,
             working_dir,
             terminal,
             started_at: Instant::now(),
@@ -787,6 +797,9 @@ impl Terminal {
         if let TerminalExecution::Display(state) = &mut self.execution {
             if !command.is_undefined() {
                 state.command = DisplayCommand::Reported(command.take());
+                self.reported_command_label = state
+                    .reported_command()
+                    .map(|command| cx.new(|cx| Markdown::new_text(command.to_owned().into(), cx)));
                 self.command.update(cx, |markdown, cx| {
                     markdown.replace(
                         format!("```\n{}\n```", state.command().unwrap_or("Terminal")),
@@ -868,6 +881,10 @@ impl Terminal {
 
     pub fn command(&self) -> &Entity<Markdown> {
         &self.command
+    }
+
+    pub fn reported_command_label(&self) -> Option<&Entity<Markdown>> {
+        self.reported_command_label.as_ref()
     }
 
     pub fn update_command_label(&mut self, label: &str, cx: &mut App) {

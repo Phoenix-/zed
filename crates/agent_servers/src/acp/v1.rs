@@ -9339,8 +9339,44 @@ exit 7
                         .command(),
                     Some(expected)
                 );
+                assert_eq!(
+                    terminal
+                        .read(cx)
+                        .display_state()
+                        .expect("display")
+                        .reported_command(),
+                    (id == "with-command").then_some("ls -la")
+                );
             });
         }
+        handle_session_notification(
+            acp::SessionNotification::new(
+                session_id.0.to_string(),
+                acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                    "without-command",
+                    acp::ToolCallUpdateFields::new().title("Updated description"),
+                )),
+            ),
+            &mut cx.to_async(),
+            &context,
+        );
+        thread.read_with(cx, |thread, cx| {
+            let terminal = thread
+                .terminal(acp_v2::TerminalId::new("without-command"))
+                .expect("terminal");
+            assert_eq!(
+                terminal
+                    .read(cx)
+                    .display_state()
+                    .expect("display")
+                    .reported_command(),
+                None
+            );
+            let (_, tool) = thread
+                .tool_call(&acp_v2::ToolCallId::new("without-command"))
+                .expect("tool");
+            assert_eq!(tool.label.read(cx).source(), "Updated description");
+        });
     }
 
     #[gpui::test]
