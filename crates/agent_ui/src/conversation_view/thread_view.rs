@@ -428,11 +428,15 @@ fn hide_terminal_command(is_expanded: bool, needs_confirmation: bool, has_headin
 }
 
 fn terminal_command_label<'a>(
-    heading: Option<&str>,
+    title: Option<&str>,
+    reported_command: Option<&str>,
     reported_label: Option<&'a Entity<Markdown>>,
     tool_label: &'a Entity<Markdown>,
 ) -> &'a Entity<Markdown> {
-    heading.and(reported_label).unwrap_or(tool_label)
+    match reported_command {
+        Some(command) if title != Some(command) => reported_label.unwrap_or(tool_label),
+        _ => tool_label,
+    }
 }
 
 fn command_preview_text(command: &str) -> String {
@@ -10073,7 +10077,8 @@ impl ThreadView {
             header_group.clone(),
             !is_expanded && !needs_confirmation && heading.is_none(),
             terminal_command_label(
-                heading,
+                tool_call.title(),
+                reported_command,
                 terminal_data.reported_command_label(),
                 &tool_call.label,
             )
@@ -15463,21 +15468,40 @@ mod tests {
     fn terminal_command_uses_current_label_when_no_distinct_report(cx: &mut gpui::TestAppContext) {
         let current = cx.new(|cx| Markdown::new_text("Updated title".into(), cx));
         let reported = cx.new(|cx| Markdown::new_text("Updated title".into(), cx));
-        let heading = terminal_heading(Some("Updated title"), Some("Updated title"));
         assert_eq!(
-            terminal_command_label(heading, Some(&reported), &current),
+            terminal_command_label(
+                Some("Updated title"),
+                Some("Updated title"),
+                Some(&reported),
+                &current
+            ),
             &current
         );
-        let legacy_heading = terminal_heading(Some("Updated title"), None);
         assert_eq!(
-            terminal_command_label(legacy_heading, None, &current),
+            terminal_command_label(Some("Updated title"), None, None, &current),
             &current
         );
-        let heading = terminal_heading(Some("Description"), Some("ls"));
         assert_eq!(
-            terminal_command_label(heading, Some(&reported), &current),
+            terminal_command_label(Some("Description"), Some("ls"), Some(&reported), &current),
             &reported
         );
+    }
+
+    #[gpui::test]
+    fn terminal_command_survives_missing_or_cleared_title(cx: &mut gpui::TestAppContext) {
+        let fallback = cx.new(|cx| Markdown::new_text("Tool call".into(), cx));
+        let reported = cx.new(|cx| Markdown::new_text("ls".into(), cx));
+        for title in [None, Some("ls"), None] {
+            let selected = terminal_command_label(title, Some("ls"), Some(&reported), &fallback);
+            assert_eq!(
+                selected,
+                if title.is_some() {
+                    &fallback
+                } else {
+                    &reported
+                }
+            );
+        }
     }
 
     #[gpui::test]
