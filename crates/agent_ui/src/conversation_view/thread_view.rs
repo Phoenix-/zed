@@ -419,6 +419,10 @@ fn command_card_text_style(window: &Window, cx: &App) -> MarkdownStyle {
     style
 }
 
+fn terminal_heading<'a>(title: Option<&'a str>, command: Option<&str>) -> Option<&'a str> {
+    title.filter(|title| command.is_some_and(|command| command != *title))
+}
+
 fn command_preview_text(command: &str) -> String {
     match command.split_once('\n') {
         Some((first, _)) => format!("{}…", strip_line_ending(first)),
@@ -10049,10 +10053,18 @@ impl ThreadView {
             .entry_view_state
             .read(cx)
             .is_tool_call_expanded(&tool_call.id);
+        let reported_command = terminal_data
+            .display_state()
+            .and_then(|state| state.command());
+        let heading = terminal_heading(tool_call.title(), reported_command);
         let command_element = self.render_collapsible_command(
             header_group.clone(),
-            !is_expanded && !needs_confirmation,
-            tool_call.label.clone(),
+            !is_expanded && !needs_confirmation && heading.is_none(),
+            if reported_command.is_some() {
+                terminal_data.command().clone()
+            } else {
+                tool_call.label.clone()
+            },
             None,
             window,
             cx,
@@ -10094,6 +10106,7 @@ impl ThreadView {
             working_dir,
             is_expanded,
         )
+        .heading(heading.map(SharedString::from))
         .rounded_corners(is_standalone, is_standalone && !has_content_below)
         .elapsed(time_elapsed)
         .running(!command_finished && !needs_confirmation)
@@ -10142,7 +10155,8 @@ impl ThreadView {
             header.sandbox_warning(self.sandbox_not_applied_warning(reason, cx))
         })
         .command_slot(command_element)
-        .show_command_in_row(!is_expanded && !needs_confirmation);
+        .show_command_in_row(!is_expanded && !needs_confirmation && heading.is_none())
+        .hide_command(!is_expanded && heading.is_some());
 
         v_flex()
             .when(layout == ToolCallLayout::Standalone, |this| {
@@ -15411,6 +15425,15 @@ fn strip_leading_command(text: &str, command_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_heading_distinguishes_description_from_command() {
+        assert_eq!(
+            super::terminal_heading(Some("Count files"), Some("ls")),
+            Some("Count files")
+        );
+        assert_eq!(super::terminal_heading(Some("ls"), Some("ls")), None);
+        assert_eq!(super::terminal_heading(Some("ls"), None), None);
+    }
     use super::*;
     use acp_thread::MessageContent;
     use gpui::UpdateGlobal;
