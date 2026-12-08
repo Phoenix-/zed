@@ -6,7 +6,9 @@ use fs::Fs;
 use gpui::{App, BorrowAppContext, Subscription};
 use settings::{Settings, SettingsStore, update_settings_file};
 
-use crate::{FeatureFlag, FeatureFlagValue, FeatureFlagsSettings, ZED_DISABLE_STAFF};
+use crate::{
+    AcpBetaFeatureFlag, FeatureFlag, FeatureFlagValue, FeatureFlagsSettings, ZED_DISABLE_STAFF,
+};
 
 pub struct FeatureFlagDescriptor {
     pub name: &'static str,
@@ -168,8 +170,7 @@ impl FeatureFlagStore {
             return Some(T::Value::on_variant());
         }
 
-        // Only apply overrides when they are specifically enabled.
-        if self.overrides_enabled() {
+        if overrides_enabled_for(T::NAME, self.overrides_enabled()) {
             if let Some(override_key) = FeatureFlagsSettings::get_global(cx).overrides.get(T::NAME)
             {
                 return variant_from_key::<T::Value>(override_key);
@@ -208,8 +209,7 @@ impl FeatureFlagStore {
             return on_variant_key;
         }
 
-        // Only apply overrides when they are specifically enabled.
-        if self.overrides_enabled() {
+        if overrides_enabled_for(descriptor.name, self.overrides_enabled()) {
             if let Some(requested) = FeatureFlagsSettings::get_global(cx)
                 .overrides
                 .get(descriptor.name)
@@ -251,6 +251,11 @@ impl FeatureFlagStore {
         }
         cfg!(debug_assertions) && T::enabled_for_staff() && !*ZED_DISABLE_STAFF
     }
+}
+
+// The Gorynych fork lets users opt into ACP v2 in local release builds.
+fn overrides_enabled_for(flag_name: &str, staff_overrides_enabled: bool) -> bool {
+    flag_name == AcpBetaFeatureFlag::NAME || staff_overrides_enabled
 }
 
 fn variant_from_key<V: FeatureFlagValue>(key: &str) -> Option<V> {
@@ -382,6 +387,30 @@ mod tests {
         let store = FeatureFlagStore::default();
         set_override(DemoFlag::NAME, "on", cx);
         assert!(store.has_flag::<DemoFlag>(cx));
+    }
+
+    #[gpui::test]
+    fn acp_beta_override_works_without_staff_access(cx: &mut App) {
+        assert!(overrides_enabled_for(AcpBetaFeatureFlag::NAME, false));
+        assert!(!overrides_enabled_for(DemoFlag::NAME, false));
+
+        init_settings_store(cx);
+        let mut store = FeatureFlagStore::default();
+        let descriptor = FeatureFlagStore::known_flags()
+            .find(|flag| flag.name == AcpBetaFeatureFlag::NAME)
+            .expect("acp-beta descriptor");
+
+        set_override(AcpBetaFeatureFlag::NAME, "on", cx);
+        assert!(store.has_flag::<AcpBetaFeatureFlag>(cx));
+        assert_eq!(store.resolved_key(descriptor, cx), "on");
+
+        store.update_server_flags(false, vec![AcpBetaFeatureFlag::NAME.to_owned()]);
+        set_override(AcpBetaFeatureFlag::NAME, "off", cx);
+        assert_eq!(
+            store.try_flag_value::<AcpBetaFeatureFlag>(cx),
+            Some(PresenceFlag::Off)
+        );
+        assert_eq!(store.resolved_key(descriptor, cx), "off");
     }
 
     /// No rule applies, so the store's `try_flag_value` returns `None`. The
