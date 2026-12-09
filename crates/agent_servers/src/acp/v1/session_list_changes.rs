@@ -37,7 +37,8 @@ pub struct ArchiveSessionRequest {
 #[notification(method = "_gorynych/sessions_changed")]
 #[serde(rename_all = "camelCase")]
 pub struct SessionsChangedNotification {
-    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub change: SessionChange,
 }
 
@@ -47,6 +48,7 @@ pub enum SessionChange {
     Added,
     Updated,
     Removed,
+    Refresh,
     #[serde(other)]
     Unknown,
 }
@@ -125,12 +127,15 @@ impl AcpSessionList {
             return;
         }
         let update = match notification.change {
-            SessionChange::Removed => acp_thread::SessionListUpdate::SessionRemoved {
-                session_id: acp_v2::SessionId::new(notification.session_id),
-            },
-            SessionChange::Added | SessionChange::Updated | SessionChange::Unknown => {
-                acp_thread::SessionListUpdate::Refresh
+            SessionChange::Removed => {
+                let Some(session_id) = notification.session_id else {
+                    return;
+                };
+                acp_thread::SessionListUpdate::SessionRemoved {
+                    session_id: acp_v2::SessionId::new(session_id),
+                }
             }
+            _ => acp_thread::SessionListUpdate::Refresh,
         };
         if let Err(error) = self.updates_tx.try_send(update) {
             log::warn!("Failed to forward a session list change: {error}");
@@ -461,7 +466,7 @@ mod tests {
         session_list.supports_groups = true;
         let session_list = Rc::new(session_list);
         session_list.apply_change(SessionsChangedNotification {
-            session_id: "unwatched".into(),
+            session_id: Some("unwatched".into()),
             change: SessionChange::Added,
         });
         assert!(
@@ -495,7 +500,7 @@ mod tests {
         ] {
             agent_connection
                 .send_notification(SessionsChangedNotification {
-                    session_id: session_id.into(),
+                    session_id: Some(session_id.into()),
                     change,
                 })
                 .expect("send sessions_changed");

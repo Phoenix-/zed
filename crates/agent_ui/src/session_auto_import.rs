@@ -640,9 +640,13 @@ impl SessionAutoImport {
     }
 
     fn is_watching(&self, source: &SessionSource) -> bool {
-        self.watchers
-            .iter()
-            .any(|watcher| &watcher.source == source && watcher.session_list.strong_count() > 0)
+        self.watchers.iter().any(|watcher| {
+            &watcher.source == source
+                && watcher
+                    .session_list
+                    .upgrade()
+                    .is_some_and(|list| list.is_alive())
+        })
     }
 
     pub fn watch(
@@ -652,6 +656,9 @@ impl SessionAutoImport {
         session_list: Rc<dyn AgentSessionList>,
         cx: &mut Context<Self>,
     ) {
+        if !session_list.is_alive() {
+            return;
+        }
         let source = SessionSource::new(agent_id, remote_connection.as_ref());
         if let Some(store) = SessionGroups::try_global(cx) {
             store.update(cx, |store, cx| {
@@ -671,8 +678,11 @@ impl SessionAutoImport {
         let updates = session_list
             .watch(cx)
             .filter(|updates| !updates.is_closed());
-        let poll_interval =
-            (updates.is_none() || !session_list.notifies_changes()).then_some(POLL_INTERVAL);
+        let poll_interval = if updates.is_none() || !session_list.notifies_changes() {
+            Some(POLL_INTERVAL)
+        } else {
+            session_list.reconciliation_interval()
+        };
         let task = cx.spawn({
             let source = source.clone();
             let session_list = Rc::downgrade(&session_list);
@@ -1416,10 +1426,14 @@ async fn watch_session_list(
     loop {
         if needs_listing {
             needs_listing = false;
-            let Some(list) = session_list.upgrade() else {
+            let Some(list) = session_list.upgrade().filter(|list| list.is_alive()) else {
                 break;
             };
-            match list_all_sessions(list.clone(), cx).await {
+            let listing = list_all_sessions(list.clone(), cx).await;
+            if !list.is_alive() {
+                break;
+            }
+            match listing {
                 Ok(listing) => {
                     let synced = this.update(cx, |this, cx| {
                         this.sync_sessions(&source, remote_connection.as_ref(), &list, listing, cx)
@@ -1448,6 +1462,9 @@ async fn watch_session_list(
                     pending_updates.push(update);
                 }
             }
+        }
+        if !session_list.upgrade().is_some_and(|list| list.is_alive()) {
+            break;
         }
         for update in pending_updates {
             match update {
@@ -1725,6 +1742,8 @@ mod tests {
         notifies_changes: bool,
         supports_archive: bool,
         fail_archive_requests: Cell<bool>,
+        disconnected: Cell<bool>,
+        reconciliation_interval: Cell<Option<Duration>>,
         list_calls: Cell<usize>,
         listing_metas: RefCell<Vec<Option<acp::Meta>>>,
         archive_requests: RefCell<Vec<(String, bool)>>,
@@ -1754,6 +1773,8 @@ mod tests {
                 notifies_changes,
                 supports_archive,
                 fail_archive_requests: Cell::new(false),
+                disconnected: Cell::new(false),
+                reconciliation_interval: Cell::new(None),
                 list_calls: Cell::new(0),
                 listing_metas: RefCell::default(),
                 archive_requests: RefCell::default(),
@@ -1830,6 +1851,14 @@ mod tests {
 
         fn notifies_changes(&self) -> bool {
             self.notifies_changes
+        }
+
+        fn is_alive(&self) -> bool {
+            !self.disconnected.get()
+        }
+
+        fn reconciliation_interval(&self) -> Option<Duration> {
+            self.reconciliation_interval.get()
         }
 
         fn supports_archive(&self) -> bool {
@@ -2466,6 +2495,46 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(list.list_calls.get(), 2);
+        assert!(thread("s2", cx).is_some());
+    }
+
+    #[gpui::test]
+    async fn test_a_slow_poll_recovers_a_missed_notification(cx: &mut TestAppContext) {
+        let auto_import = init_test(cx);
+        let list = FakeSessionList::new(true, vec![]);
+        let interval = Duration::from_secs(10 * 60);
+        list.reconciliation_interval.set(Some(interval));
+        watch(&auto_import, &list, cx);
+
+        list.sessions
+            .borrow_mut()
+            .push(session("s2", "Second", "/project", 2));
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(list.list_calls.get(), 1);
+        assert!(thread("s2", cx).is_none());
+        cx.executor().advance_clock(interval - POLL_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(list.list_calls.get(), 2);
+        assert!(thread("s2", cx).is_some());
+    }
+
+    #[gpui::test]
+    async fn test_a_new_watcher_can_replace_a_closed_connection_before_its_task_exits(
+        cx: &mut TestAppContext,
+    ) {
+        let auto_import = init_test(cx);
+        let old = FakeSessionList::new(true, vec![]);
+        watch(&auto_import, &old, cx);
+        let new = FakeSessionList::new(true, vec![session("s2", "Second", "/project", 2)]);
+
+        // A thread still owns the old list, and its watcher has not processed EOF yet.
+        old.disconnected.set(true);
+        old.updates_tx.close();
+        watch(&auto_import, &new, cx);
+
+        assert_eq!(old.list_calls.get(), 1);
+        assert_eq!(new.list_calls.get(), 1);
         assert!(thread("s2", cx).is_some());
     }
 

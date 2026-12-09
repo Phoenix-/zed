@@ -674,6 +674,16 @@ pub struct SessionGroup {
 pub type SessionAttributes = serde_json::Map<String, serde_json::Value>;
 
 pub trait AgentSessionList {
+    /// Whether this list still belongs to a usable connection.
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    /// An occasional full refresh can recover push notifications missed in transit.
+    fn reconciliation_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     fn service_id(&self) -> Option<&str> {
         None
     }

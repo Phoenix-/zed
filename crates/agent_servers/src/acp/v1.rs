@@ -411,6 +411,10 @@ impl AcpSessionList {
         }
     }
 
+    pub(super) fn disconnect(&self) {
+        self.updates_tx.close();
+    }
+
     fn notify_update(&self) {
         self.updates_tx
             .try_send(acp_thread::SessionListUpdate::Refresh)
@@ -449,6 +453,15 @@ impl AcpSessionList {
 }
 
 impl AgentSessionList for AcpSessionList {
+    fn is_alive(&self) -> bool {
+        !self.updates_tx.is_closed()
+    }
+
+    fn reconciliation_interval(&self) -> Option<std::time::Duration> {
+        (matches!(self.connection, SessionListConnection::V2(..)) && self.notifies_changes)
+            .then_some(std::time::Duration::from_secs(10 * 60))
+    }
+
     fn service_id(&self) -> Option<&str> {
         self.service_id.as_deref()
     }

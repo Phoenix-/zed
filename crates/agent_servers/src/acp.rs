@@ -326,6 +326,9 @@ impl ForegroundWorkItem for ClientDisconnectWork {
             pending.borrow_mut().clear();
         }
         context.session_state.borrow_mut().clear();
+        if let Some(list) = context.session_list.borrow_mut().take() {
+            list.disconnect();
+        }
         let threads = context
             .sessions
             .borrow()

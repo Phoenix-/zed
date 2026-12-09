@@ -1765,11 +1765,28 @@ impl AgentConnection for AcpV2Connection {
             Ok(request) => request,
             Err(error) => return Task::ready(Err(SteeringError::Refused(error))),
         };
+        let echoes_steering = self
+            .initialize_response
+            .capabilities
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("gorynych/steeringEcho"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_else(|| {
+                // Older Gorynych services already echo accepted steers over v2.
+                self.initialize_response.info.name == "gorynych"
+                    && self
+                        .session_list
+                        .as_ref()
+                        .is_some_and(|list| list.service_id().is_some())
+            });
         let connection = self.connection.clone();
         cx.foreground_executor().spawn(async move {
             super::v1::steering_response(connection.send_request(request).block_task().await).map(
                 |outcome| match outcome {
-                    SteeringOutcome::Injected => SteeringOutcome::InjectedWithEcho,
+                    SteeringOutcome::Injected if echoes_steering => {
+                        SteeringOutcome::InjectedWithEcho
+                    }
                     outcome => outcome,
                 },
             )
@@ -4339,11 +4356,25 @@ done
                 .is_empty()
         );
 
+        harness
+            .agent
+            .send_notification(SessionsChangedNotification {
+                session_id: None,
+                change: SessionChange::Refresh,
+            })
+            .expect("invalidate the list after reconnect");
+        assert!(matches!(
+            bounded(watcher.recv(), cx)
+                .await
+                .expect("reconnect refresh"),
+            SessionListUpdate::Refresh
+        ));
+
         let child = acp::SessionId::new("saved");
         harness
             .agent
             .send_notification(SessionsChangedNotification {
-                session_id: child.to_string(),
+                session_id: Some(child.to_string()),
                 change: SessionChange::Added,
             })
             .expect("announce child");
@@ -4437,13 +4468,21 @@ done
         harness
             .agent
             .send_notification(SessionsChangedNotification {
-                session_id: child.to_string(),
+                session_id: Some(child.to_string()),
                 change: SessionChange::Removed,
             })
             .expect("remove child");
         assert!(
             matches!(bounded(watcher.recv(), cx).await.expect("removal"),
             SessionListUpdate::SessionRemoved { session_id } if session_id == child)
+        );
+
+        let retained_list = weak.upgrade().expect("the old connection is retained");
+        drop(harness._agent_task);
+        assert!(bounded(watcher.recv(), cx).await.is_err());
+        assert!(
+            !retained_list.is_alive(),
+            "EOF ends the watch while the list still lives"
         );
     }
 
@@ -4453,10 +4492,10 @@ done
     ) {
         use acp_thread::{SteeringError, SteeringOutcome};
 
-        let capabilities = session_capabilities().meta(acp::Meta::from_iter([(
-            "gorynych/sessionAttributes".into(),
-            json!(true),
-        )]));
+        let capabilities = session_capabilities().meta(acp::Meta::from_iter([
+            ("gorynych/sessionAttributes".into(), json!(true)),
+            ("gorynych/steeringEcho".into(), json!(true)),
+        ]));
         let initialize = acp::InitializeResponse::new(
             ProtocolVersion::V2,
             acp::Implementation::new("gorynych", "1"),
@@ -4562,6 +4601,52 @@ done
         );
         harness.drain_updates(cx).await;
         assert!(!read_only.read_with(cx, |thread, _| thread.interactivity().is_read_only()));
+    }
+
+    #[gpui::test]
+    async fn v2_steering_without_the_echo_capability_only_expects_legacy_gorynych_to_echo(
+        cx: &mut TestAppContext,
+    ) {
+        use acp_thread::SteeringOutcome;
+
+        for (name, service_id, outcome) in [
+            ("steering-agent", None, SteeringOutcome::Injected),
+            (
+                "gorynych",
+                Some("legacy"),
+                SteeringOutcome::InjectedWithEcho,
+            ),
+        ] {
+            let mut meta = acp::Meta::from_iter([("steering".into(), json!({"supported":true}))]);
+            if let Some(service_id) = service_id {
+                meta.insert("gorynych/serviceId".into(), json!(service_id));
+            }
+            let initialize = acp::InitializeResponse::new(
+                ProtocolVersion::V2,
+                acp::Implementation::new(name, "1"),
+            )
+            .capabilities(session_capabilities())
+            .meta(meta);
+            let harness =
+                SessionHarness::with_initialize_response(initialize, vec![], vec![], cx).await;
+            let thread = harness.resumed_thread(None, cx).await;
+            let pending = cx.update(|cx| {
+                harness.client.steer(
+                    thread.read(cx).session_id(),
+                    vec!["steer".into()],
+                    "id".into(),
+                    cx,
+                )
+            });
+            let (_, responder) = bounded(harness.steer_requests.recv(), cx)
+                .await
+                .expect("steer");
+            responder.respond(json!({"outcome":"injected"})).unwrap();
+            assert_eq!(
+                bounded(pending, cx).await.expect("steering result"),
+                outcome
+            );
+        }
     }
 
     #[gpui::test]
