@@ -3371,10 +3371,15 @@ impl ThreadView {
             let response = request.await;
             this.update_in(cx, |this, window, cx| {
                 match response {
-                    Ok(acp_thread::SteeringOutcome::Injected) => {
+                    Ok(
+                        outcome @ (acp_thread::SteeringOutcome::Injected
+                        | acp_thread::SteeringOutcome::InjectedWithEcho),
+                    ) => {
                         this.message_queue
                             .finish_steering(id, QueueEntryDelivery::Queued);
-                        if let Some(entry) = this.message_queue.remove(id) {
+                        if let Some(entry) = this.message_queue.remove(id)
+                            && outcome == acp_thread::SteeringOutcome::Injected
+                        {
                             this.thread.update(cx, |thread, cx| {
                                 thread.append_steered_user_message(entry.content, cx)
                             });

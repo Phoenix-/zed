@@ -5848,6 +5848,18 @@ pub(crate) mod tests {
 
     #[gpui::test(iterations = 10)]
     async fn test_external_steering_does_not_cancel_or_start_another_turn(cx: &mut TestAppContext) {
+        check_external_steering(cx, acp_thread::SteeringOutcome::Injected).await;
+    }
+
+    #[gpui::test]
+    async fn test_external_steering_leaves_a_v2_echo_to_the_agent(cx: &mut TestAppContext) {
+        check_external_steering(cx, acp_thread::SteeringOutcome::InjectedWithEcho).await;
+    }
+
+    async fn check_external_steering(
+        cx: &mut TestAppContext,
+        outcome: acp_thread::SteeringOutcome,
+    ) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_steering();
         let (conversation_view, cx) =
@@ -5874,9 +5886,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_eq!(connection.steering_calls().len(), 1);
         assert!(connection.take_cancel_calls().is_empty());
-        response
-            .send(Ok(acp_thread::SteeringOutcome::Injected))
-            .expect("steering waiter");
+        response.send(Ok(outcome)).expect("steering waiter");
         cx.run_until_parked();
         let session_id = view.read_with(cx, |view, cx| {
             assert!(view.message_queue.is_empty());
@@ -5888,7 +5898,11 @@ pub(crate) mod tests {
                     .iter()
                     .filter(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
                     .count(),
-                2
+                if outcome == acp_thread::SteeringOutcome::Injected {
+                    2
+                } else {
+                    1
+                }
             );
             thread.session_id().clone()
         });

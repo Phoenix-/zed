@@ -1,4 +1,4 @@
-//! Client model for the Gorynych ACP v1 session-state extension.
+//! Client model for Gorynych's aggregate activity snapshots in the sidebar and ACP v1 threads.
 //!
 //! The extension reports a session's aggregate foreground activity as a snapshot in
 //! `_meta` and as live `_gorynych/session_state` notifications. Revisions increase

@@ -51,24 +51,30 @@ pub enum SessionChange {
     Unknown,
 }
 
-pub(super) fn advertises_sessions_changed(
+#[cfg(test)]
+fn advertises_sessions_changed(
     capabilities: &acp::AgentCapabilities,
     response_meta: Option<&acp::Meta>,
 ) -> bool {
-    advertises(capabilities, response_meta, SESSIONS_CHANGED_META_KEY)
+    advertises(
+        capabilities.meta.as_ref(),
+        response_meta,
+        SESSIONS_CHANGED_META_KEY,
+    )
 }
 
-pub(super) fn advertises_archive(
+#[cfg(test)]
+fn advertises_archive(
     capabilities: &acp::AgentCapabilities,
     response_meta: Option<&acp::Meta>,
 ) -> bool {
-    advertises(capabilities, response_meta, ARCHIVE_META_KEY)
+    advertises(capabilities.meta.as_ref(), response_meta, ARCHIVE_META_KEY)
 }
 
 /// Reads a flag from the capabilities `_meta`, falling back to the `_meta` of the
 /// `initialize` response.
 fn advertises(
-    capabilities: &acp::AgentCapabilities,
+    capabilities: Option<&acp::Meta>,
     response_meta: Option<&acp::Meta>,
     key: &str,
 ) -> bool {
@@ -76,12 +82,12 @@ fn advertises(
         meta.and_then(|meta| meta.get(key))
             .and_then(|value| value.as_bool())
     };
-    flag(capabilities.meta.as_ref())
+    flag(capabilities)
         .or_else(|| flag(response_meta))
         .unwrap_or(false)
 }
 
-pub(super) fn handle_sessions_changed(
+pub(in crate::acp) fn handle_sessions_changed(
     notification: SessionsChangedNotification,
     _cx: &mut AsyncApp,
     context: &ClientContext,
@@ -94,6 +100,23 @@ pub(super) fn handle_sessions_changed(
 }
 
 impl AcpSessionList {
+    pub(super) fn configure_extensions(
+        &mut self,
+        capabilities: Option<&acp::Meta>,
+        response_meta: Option<&acp::Meta>,
+    ) {
+        self.notifies_changes = advertises(capabilities, response_meta, SESSIONS_CHANGED_META_KEY);
+        self.supports_archive = advertises(capabilities, response_meta, ARCHIVE_META_KEY);
+        self.supports_session_state = super::session_state::advertises_meta(capabilities);
+        self.supports_session_attributes =
+            advertises(capabilities, None, "gorynych/sessionAttributes");
+        self.supports_groups = advertises(capabilities, None, "gorynych/groups");
+        self.service_id = response_meta
+            .and_then(|meta| meta.get("gorynych/serviceId"))
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+    }
+
     fn apply_change(&self, notification: SessionsChangedNotification) {
         // The list holds a receiver of its own, so the channel stays open: without a
         // watcher, every change would queue for the life of the connection. A
@@ -130,8 +153,7 @@ impl AcpSessionList {
         };
         cx.foreground_executor().spawn(async move {
             connection
-                .send_request(request)
-                .block_task()
+                .request(request)
                 .await
                 .map_err(crate::acp::map_acp_error)?;
             Ok(())
@@ -573,11 +595,12 @@ struct DeleteGroupRequest {
     group_id: String,
 }
 
-pub(super) fn advertises_extension(capabilities: &acp::AgentCapabilities, key: &str) -> bool {
-    advertises(capabilities, None, key)
+#[cfg(test)]
+fn advertises_extension(capabilities: &acp::AgentCapabilities, key: &str) -> bool {
+    advertises(capabilities.meta.as_ref(), None, key)
 }
 
-pub(super) fn handle_groups_changed(
+pub(in crate::acp) fn handle_groups_changed(
     notification: GroupsChangedNotification,
     _cx: &mut AsyncApp,
     context: &ClientContext,
@@ -611,8 +634,7 @@ impl AcpSessionList {
         };
         cx.foreground_executor().spawn(async move {
             Ok(connection
-                .send_request(request)
-                .block_task()
+                .request(request)
                 .await
                 .map_err(crate::acp::map_acp_error)?
                 .attributes)
@@ -634,8 +656,7 @@ impl AcpSessionList {
         };
         cx.foreground_executor().spawn(async move {
             Ok(connection
-                .send_request(request)
-                .block_task()
+                .request(request)
                 .await
                 .map_err(crate::acp::map_acp_error)?
                 .attributes)
@@ -655,8 +676,7 @@ impl AcpSessionList {
         };
         cx.foreground_executor().spawn(async move {
             Ok(connection
-                .send_request(request)
-                .block_task()
+                .request(request)
                 .await
                 .map_err(crate::acp::map_acp_error)?
                 .groups)
@@ -679,8 +699,7 @@ impl AcpSessionList {
         };
         cx.foreground_executor().spawn(async move {
             Ok(connection
-                .send_request(request)
-                .block_task()
+                .request(request)
                 .await
                 .map_err(crate::acp::map_acp_error)?
                 .group)
@@ -702,8 +721,7 @@ impl AcpSessionList {
         };
         cx.foreground_executor().spawn(async move {
             connection
-                .send_request(request)
-                .block_task()
+                .request(request)
                 .await
                 .map_err(crate::acp::map_acp_error)?;
             Ok(())

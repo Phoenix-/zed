@@ -23,16 +23,17 @@ const MAX_PENDING_SESSION_STATES: usize = 64;
 
 /// Reads the numeric capability flag from the agent capabilities `_meta`.
 pub(super) fn advertises(capabilities: &acp::AgentCapabilities) -> bool {
-    capabilities
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.get(SESSION_STATE_META_KEY))
+    advertises_meta(capabilities.meta.as_ref())
+}
+
+pub(in crate::acp) fn advertises_meta(meta: Option<&acp::Meta>) -> bool {
+    meta.and_then(|meta| meta.get(SESSION_STATE_META_KEY))
         .and_then(Value::as_u64)
         == Some(1)
 }
 
 #[derive(Debug)]
-pub(super) struct SessionStateNotification {
+pub(in crate::acp) struct SessionStateNotification {
     pub session_id: acp_v2::SessionId,
     /// `None` when the payload was malformed, which leaves activity unconfirmed.
     pub snapshot: Option<SessionStateSnapshot>,
@@ -40,7 +41,9 @@ pub(super) struct SessionStateNotification {
 
 /// Parses the custom notification tolerantly: a bad state or revision still names a
 /// session and marks it unconfirmed, while a missing session ID cannot be routed.
-pub(super) fn parse_notification(message: &UntypedMessage) -> Option<SessionStateNotification> {
+pub(in crate::acp) fn parse_notification(
+    message: &UntypedMessage,
+) -> Option<SessionStateNotification> {
     if message.method() != SESSION_STATE_NOTIFICATION_METHOD {
         return None;
     }

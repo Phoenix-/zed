@@ -448,6 +448,8 @@ pub trait AgentSessionRetry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SteeringOutcome {
     Injected,
+    /// The agent delivers the accepted message on the session's update stream.
+    InjectedWithEcho,
     PromptRequired,
 }
 

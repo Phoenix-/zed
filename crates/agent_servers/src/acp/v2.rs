@@ -164,6 +164,7 @@ struct SessionOwner {
     project_entity_id: gpui::EntityId,
     context: SessionContext,
     history_loaded: bool,
+    steering: Option<bool>,
     initialization: Option<SessionInitialization>,
     closing: Option<Shared<Task<Result<(), Arc<anyhow::Error>>>>>,
 }
@@ -199,6 +200,7 @@ pub struct AcpV2Connection {
     connection: V2ConnectionTo<Agent>,
     initialize_request: acp::InitializeRequest,
     initialize_response: acp::InitializeResponse,
+    session_list: Option<Rc<super::AcpSessionList>>,
     auth_status: Option<Rc<ConnectionAuthStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
     request_elicitations: Entity<ElicitationStore>,
@@ -343,11 +345,12 @@ impl AcpV2Connection {
         let auth_status = cx
             .update(|cx| cx.has_flag::<AcpBetaFeatureFlag>())
             .then(ConnectionAuthStatus::new);
+        let client_session_list = Rc::new(RefCell::new(None));
         let context = ClientContext {
             auth_status: auth_status.as_ref().map(Rc::downgrade).unwrap_or_default(),
             sessions: sessions.clone(),
             pending_session_updates: Some(pending_session_updates.clone()),
-            session_list: Rc::new(RefCell::new(None)),
+            session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
             active_request_scopes: Some(RefCell::new(Default::default())),
             accepts_subagent_updates: true,
@@ -457,11 +460,19 @@ impl AcpV2Connection {
                 .as_ref()
                 .is_some_and(|auth| auth.status.is_some())
         });
+        let session_list = super::AcpSessionList::new_v2(
+            connection.clone(),
+            dispatch_tx.clone(),
+            sessions.clone(),
+            &initialize_response,
+        );
+        *client_session_list.borrow_mut() = session_list.clone();
         let result = Self {
             id,
             connection,
             initialize_request,
             initialize_response,
+            session_list,
             auth_status,
             agent_server_store,
             request_elicitations,
@@ -599,7 +610,7 @@ impl AcpV2Connection {
         cx.foreground_executor().spawn(response)
     }
 
-    fn scoped_request<Request: JsonRpcRequest + 'static>(
+    pub(super) fn scoped_request<Request: JsonRpcRequest + 'static>(
         connection: &V2ConnectionTo<Agent>,
         dispatch_tx: &mpsc::UnboundedSender<ForegroundWork>,
         request: Request,
@@ -817,6 +828,7 @@ impl AcpV2Connection {
                 project_entity_id,
                 context,
                 history_loaded: true,
+                steering: None,
                 initialization: None,
                 closing: None,
             },
@@ -829,8 +841,17 @@ impl AcpV2Connection {
         thread: &Entity<AcpThread>,
         config_options: Vec<acp::SessionConfigOption>,
         available_commands: Vec<acp::AvailableCommand>,
+        meta: Option<&acp::Meta>,
         cx: &mut App,
     ) -> Result<()> {
+        if let Some(owner) = self
+            .session_owners
+            .borrow_mut()
+            .get_mut(thread.read(cx).session_id())
+            && owner.thread.entity_id() == thread.entity_id()
+        {
+            owner.steering = super::v1::steering_session_override(meta);
+        }
         let options = self
             .sessions
             .borrow()
@@ -841,6 +862,9 @@ impl AcpV2Connection {
         *options.config_options.borrow_mut() = config_options.clone();
         options.tx.borrow_mut().send(()).log_err();
         thread.update(cx, |thread, cx| {
+            if let Some(interactivity) = acp_thread::interactivity::interactivity_from_meta(meta) {
+                thread.set_interactivity(interactivity, cx);
+            }
             thread.update_available_commands(available_commands, cx);
             cx.emit(acp_thread::AcpThreadEvent::ConfigOptionsUpdated(
                 config_options,
@@ -1149,6 +1173,7 @@ impl AcpV2Connection {
                             &thread,
                             response.config_options,
                             response.available_commands,
+                            response.meta.as_ref(),
                             cx,
                         )
                     })
@@ -1382,6 +1407,24 @@ impl AgentConnection for AcpV2Connection {
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        self.new_session_with_attributes(project, work_dirs, Default::default(), cx)
+    }
+
+    fn new_session_with_attributes(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        attributes: acp_thread::SessionAttributes,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        if !attributes.is_empty()
+            && !self
+                .session_list
+                .as_ref()
+                .is_some_and(|list| list.supports_session_attributes())
+        {
+            return Task::ready(Err(anyhow!("initial session attributes not supported")));
+        }
         let path_style = project.read(cx).path_style(cx);
         let context = match self.session_context(
             mcp_configurations_for_project(&project, cx),
@@ -1394,6 +1437,12 @@ impl AgentConnection for AcpV2Connection {
         let mut request = acp::NewSessionRequest::new(context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
             .mcp_servers(context.mcp_servers.clone());
+        if !attributes.is_empty() {
+            request = request.meta(acp::Meta::from_iter([(
+                "gorynych/attributes".into(),
+                serde_json::Value::Object(attributes),
+            )]));
+        }
         if self.supports_initial_config_options(cx) {
             // `apply_new_session_defaults` still runs after creation, so defaults the agent
             // ignored here (for example, ones that depend on another option) get another chance.
@@ -1478,6 +1527,7 @@ impl AgentConnection for AcpV2Connection {
                                 &thread,
                                 response.config_options,
                                 response.available_commands,
+                                response.meta.as_ref(),
                                 cx,
                             )
                         })
@@ -1684,6 +1734,48 @@ impl AgentConnection for AcpV2Connection {
         Self::observe_close(task, Some(thread), cx)
     }
 
+    fn supports_steering(&self, session_id: &acp::SessionId, _cx: &App) -> bool {
+        self.session_owners
+            .borrow()
+            .get(session_id)
+            .is_some_and(|owner| {
+                owner.initialization.is_none()
+                    && owner.closing.is_none()
+                    && owner.thread.upgrade().is_some()
+                    && owner.steering.unwrap_or_else(|| {
+                        super::v1::steering_advertised(self.initialize_response.meta.as_ref())
+                    })
+            })
+    }
+
+    fn steer(
+        &self,
+        session_id: &acp::SessionId,
+        content: Vec<acp::ContentBlock>,
+        prompt_id: SharedString,
+        cx: &App,
+    ) -> Task<Result<acp_thread::SteeringOutcome, acp_thread::SteeringError>> {
+        use acp_thread::{SteeringError, SteeringOutcome};
+        if !self.supports_steering(session_id, cx) {
+            return Task::ready(Err(SteeringError::Refused(anyhow!(
+                "This session does not support steering"
+            ))));
+        }
+        let request = match super::v1::steering_request(session_id, content, prompt_id.as_ref()) {
+            Ok(request) => request,
+            Err(error) => return Task::ready(Err(SteeringError::Refused(error))),
+        };
+        let connection = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            super::v1::steering_response(connection.send_request(request).block_task().await).map(
+                |outcome| match outcome {
+                    SteeringOutcome::Injected => SteeringOutcome::InjectedWithEcho,
+                    outcome => outcome,
+                },
+            )
+        })
+    }
+
     fn receipt_submissions(
         &self,
         session_id: &acp::SessionId,
@@ -1852,13 +1944,9 @@ impl AgentConnection for AcpV2Connection {
     }
 
     fn session_list(&self, _cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
-        let capabilities = self.initialize_response.capabilities.session.as_ref()?;
-        Some(Rc::new(V2SessionList {
-            connection: self.connection.clone(),
-            dispatch_tx: self.dispatch_tx.clone(),
-            sessions: self.sessions.clone(),
-            supports_delete: capabilities.delete.is_some(),
-        }))
+        self.session_list
+            .clone()
+            .map(|list| list as Rc<dyn AgentSessionList>)
     }
 
     fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
@@ -1866,92 +1954,50 @@ impl AgentConnection for AcpV2Connection {
     }
 }
 
-struct V2SessionList {
-    connection: V2ConnectionTo<Agent>,
-    dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
-    sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
-    supports_delete: bool,
-}
-
-impl AgentSessionList for V2SessionList {
-    fn list_sessions(
-        &self,
-        request: AgentSessionListRequest,
-        cx: &mut App,
-    ) -> Task<Result<AgentSessionListResponse>> {
-        let response = AcpV2Connection::scoped_request(
-            &self.connection,
-            &self.dispatch_tx,
-            acp::ListSessionsRequest::new()
-                .cwd(request.cwd.map(acp::AbsolutePath::new))
-                .cursor(request.cursor.map(acp::SessionListCursor::new))
-                .meta(request.meta),
-        );
-        cx.foreground_executor().spawn(async move {
-            let response = response.await?;
-            Ok(AgentSessionListResponse {
-                sessions: response
-                    .sessions
-                    .into_iter()
-                    .map(|session| {
-                        let mut information = AgentSessionInfo::new(session.session_id);
-                        information.work_dirs = Some(work_dirs_from_session_info(
-                            session.cwd.into_inner(),
-                            session
-                                .additional_directories
-                                .into_iter()
-                                .map(acp::AbsolutePath::into_inner)
-                                .collect(),
-                        ));
-                        information.apply_update(
-                            acp::SessionInfoUpdate::new()
-                                .title(session.title)
-                                .updated_at(session.updated_at),
-                        );
-                        // List metadata is a snapshot, so null-valued keys are data.
-                        information.meta = session.meta;
-                        information
-                    })
-                    .collect(),
-                next_cursor: response.next_cursor.map(|cursor| cursor.0.to_string()),
-                meta: response.meta,
-            })
+pub(super) fn list_sessions(
+    connection: &V2ConnectionTo<Agent>,
+    dispatch_tx: &mpsc::UnboundedSender<ForegroundWork>,
+    request: AgentSessionListRequest,
+    cx: &mut App,
+) -> Task<Result<AgentSessionListResponse>> {
+    let response = AcpV2Connection::scoped_request(
+        connection,
+        dispatch_tx,
+        acp::ListSessionsRequest::new()
+            .cwd(request.cwd.map(acp::AbsolutePath::new))
+            .cursor(request.cursor.map(acp::SessionListCursor::new))
+            .meta(request.meta),
+    );
+    cx.foreground_executor().spawn(async move {
+        let response = response.await?;
+        Ok(AgentSessionListResponse {
+            sessions: response
+                .sessions
+                .into_iter()
+                .map(|session| {
+                    let mut information = AgentSessionInfo::new(session.session_id);
+                    information.work_dirs = Some(work_dirs_from_session_info(
+                        session.cwd.into_inner(),
+                        session
+                            .additional_directories
+                            .into_iter()
+                            .map(acp::AbsolutePath::into_inner)
+                            .collect(),
+                    ));
+                    information.apply_update(
+                        acp::SessionInfoUpdate::new()
+                            .title(session.title)
+                            .updated_at(session.updated_at),
+                    );
+                    // List metadata is a snapshot, so null-valued keys are data.
+                    information.meta = session.meta;
+                    information
+                })
+                .collect(),
+            next_cursor: response.next_cursor.map(|cursor| cursor.0.to_string()),
+            meta: response.meta,
         })
-    }
-
-    fn supports_delete(&self) -> bool {
-        self.supports_delete
-    }
-
-    fn delete_session(&self, session_id: &acp::SessionId, cx: &mut App) -> Task<Result<()>> {
-        if !self.supports_delete() {
-            return Task::ready(Err(anyhow!("Deleting sessions is not supported")));
-        }
-        if self
-            .sessions
-            .borrow()
-            .get(session_id)
-            .is_some_and(|session| session.subagent_root.is_some())
-        {
-            return Task::ready(Err(anyhow!("Cannot delete a subagent session")));
-        }
-        let response = AcpV2Connection::scoped_request(
-            &self.connection,
-            &self.dispatch_tx,
-            acp::DeleteSessionRequest::new(session_id.clone()),
-        );
-        cx.foreground_executor().spawn(async move {
-            match response.await {
-                Ok(_) => Ok(()),
-                Err(error) if is_resource_not_found(&error) => Ok(()),
-                Err(error) => Err(error),
-            }
-        })
-    }
-
-    fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
-        self
-    }
+    })
 }
 
 #[derive(Clone)]
@@ -2122,8 +2168,13 @@ impl ReceiptSessionSubmissions for V2SessionSubmissions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acp_thread::ElicitationStatus;
+    use crate::acp::v1::session_list_changes::{
+        ArchiveSessionRequest, GroupsChangedNotification, SessionChange,
+        SessionsChangedNotification,
+    };
+    use acp_thread::{ElicitationStatus, SessionListUpdate};
     use agent_client_protocol::{
+        UntypedMessage,
         v1::schema::{self as acp_v1, ErrorCode},
         v2::Responder,
     };
@@ -2176,6 +2227,9 @@ mod tests {
             acp::ListSessionsRequest,
             Responder<acp::ListSessionsResponse>,
         )>,
+        archive_requests:
+            async_channel::Receiver<(ArchiveSessionRequest, Responder<serde_json::Value>)>,
+        steer_requests: async_channel::Receiver<(UntypedMessage, Responder<serde_json::Value>)>,
         delete_requests: async_channel::Receiver<(
             acp::DeleteSessionRequest,
             Responder<acp::DeleteSessionResponse>,
@@ -2201,6 +2255,25 @@ mod tests {
             after_config: Vec<acp::SessionUpdate>,
             cx: &mut TestAppContext,
         ) -> Self {
+            Self::with_initialize_response(
+                acp::InitializeResponse::new(
+                    ProtocolVersion::V2,
+                    acp::Implementation::new("session-agent", "1"),
+                )
+                .capabilities(capabilities),
+                after_new,
+                after_config,
+                cx,
+            )
+            .await
+        }
+
+        async fn with_initialize_response(
+            initialize: acp::InitializeResponse,
+            after_new: Vec<acp::SessionUpdate>,
+            after_config: Vec<acp::SessionUpdate>,
+            cx: &mut TestAppContext,
+        ) -> Self {
             cx.update(|cx| {
                 let store = settings::SettingsStore::test(cx);
                 cx.set_global(store);
@@ -2218,6 +2291,8 @@ mod tests {
             let hold_new_responses = Arc::new(Mutex::new(false));
             let deferred_new = hold_new_responses.clone();
             let (list_sender, list_requests) = async_channel::unbounded();
+            let (archive_sender, archive_requests) = async_channel::unbounded();
+            let (steer_sender, steer_requests) = async_channel::unbounded();
             let (delete_sender, delete_requests) = async_channel::unbounded();
             let (config_sender, config_requests) = async_channel::unbounded();
             let (config_responses, config_received) = async_channel::unbounded::<
@@ -2242,13 +2317,7 @@ mod tests {
                         async move |_: acp::InitializeRequest,
                                     responder: Responder<acp::InitializeResponse>,
                                     _| {
-                            responder.respond(
-                                acp::InitializeResponse::new(
-                                    ProtocolVersion::V2,
-                                    acp::Implementation::new("session-agent", "1"),
-                                )
-                                .capabilities(capabilities.clone()),
-                            )
+                            responder.respond(initialize.clone())
                         },
                         agent_client_protocol::on_receive_request!(),
                     )
@@ -2257,6 +2326,30 @@ mod tests {
                             list_sender
                                 .try_send((request, responder))
                                 .expect("list receiver");
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |request: UntypedMessage, responder, _connection| {
+                            if request.method() != "_session/steering" {
+                                return Ok(agent_client_protocol::Handled::No {
+                                    message: (request, responder),
+                                    retry: false,
+                                });
+                            }
+                            steer_sender
+                                .try_send((request, responder))
+                                .expect("steering receiver");
+                            Ok(agent_client_protocol::Handled::Yes)
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |request: ArchiveSessionRequest, responder, _| {
+                            archive_sender
+                                .try_send((request, responder))
+                                .expect("archive receiver");
                             Ok(())
                         },
                         agent_client_protocol::on_receive_request!(),
@@ -2410,6 +2503,8 @@ mod tests {
                 config_replies,
                 hold_config,
                 list_requests,
+                archive_requests,
+                steer_requests,
                 delete_requests,
                 closes,
                 close_requests,
@@ -4179,6 +4274,294 @@ done
             assert!(validate_prompt_content(&capabilities, &[block]).is_ok());
         }
         assert!(validate_prompt_content(&acp::PromptCapabilities::default(), &[]).is_err());
+    }
+
+    #[gpui::test]
+    async fn v2_gorynych_auto_import_watches_new_sessions_after_the_list_is_dropped(
+        cx: &mut TestAppContext,
+    ) {
+        let capabilities = session_capabilities().meta(acp::Meta::from_iter([
+            ("gorynych/sessionsChanged".into(), json!(true)),
+            ("gorynych/archive".into(), json!(true)),
+            ("gorynych/sessionState".into(), json!(1)),
+            ("gorynych/sessionAttributes".into(), json!(true)),
+            ("gorynych/groups".into(), json!(true)),
+        ]));
+        let initialize = acp::InitializeResponse::new(
+            ProtocolVersion::V2,
+            acp::Implementation::new("gorynych", "1"),
+        )
+        .capabilities(capabilities)
+        .meta(acp::Meta::from_iter([(
+            "gorynych/serviceId".into(),
+            json!("local-service"),
+        )]));
+        let harness =
+            SessionHarness::with_initialize_response(initialize, vec![], vec![], cx).await;
+        let list = cx
+            .update(|cx| harness.client.session_list(cx))
+            .expect("session list");
+        assert!(list.notifies_changes());
+        assert!(list.supports_archive());
+        assert!(list.supports_session_state());
+        assert!(list.supports_session_attributes());
+        assert!(list.supports_groups());
+        assert_eq!(list.service_id(), Some("local-service"));
+        let watcher = cx
+            .update(|cx| list.watch(cx))
+            .expect("auto-import subscription");
+        let weak = Rc::downgrade(&list);
+        drop(list);
+        assert!(
+            weak.upgrade().is_some(),
+            "the connection owns the list the importer watches"
+        );
+
+        let list_sessions = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                weak.upgrade()
+                    .expect("list owner")
+                    .list_sessions(Default::default(), cx)
+            })
+        };
+        let listing = list_sessions(cx);
+        let (_, respond) = bounded(harness.list_requests.recv(), cx)
+            .await
+            .expect("initial listing");
+        respond
+            .respond(acp::ListSessionsResponse::new(vec![]))
+            .expect("empty list");
+        assert!(
+            bounded(listing, cx)
+                .await
+                .expect("initial result")
+                .sessions
+                .is_empty()
+        );
+
+        let child = acp::SessionId::new("saved");
+        harness
+            .agent
+            .send_notification(SessionsChangedNotification {
+                session_id: child.to_string(),
+                change: SessionChange::Added,
+            })
+            .expect("announce child");
+        assert!(matches!(
+            bounded(watcher.recv(), cx).await.expect("refresh"),
+            SessionListUpdate::Refresh
+        ));
+        let listing = list_sessions(cx);
+        let (_, respond) = bounded(harness.list_requests.recv(), cx)
+            .await
+            .expect("refreshed listing");
+        let list_meta = acp::Meta::from_iter([
+            ("gorynych/parentSessionId".into(), json!("parent")),
+            (
+                "gorynych/sessionState".into(),
+                json!({"state":"running","epoch":"host","revision":1}),
+            ),
+            ("gorynych/attributes".into(), json!({"label":"worker"})),
+        ]);
+        respond
+            .respond(acp::ListSessionsResponse::new(vec![
+                acp::SessionInfo::new(child.clone(), session_path("a")).meta(list_meta.clone()),
+            ]))
+            .expect("list child");
+        let page = bounded(listing, cx).await.expect("refreshed result");
+        assert_eq!(page.sessions[0].session_id, child);
+        assert_eq!(page.sessions[0].meta.as_ref(), Some(&list_meta));
+
+        harness
+            .agent
+            .send_notification(
+                UntypedMessage::new(
+                    acp_thread::SESSION_STATE_NOTIFICATION_METHOD,
+                    json!({"sessionId":"saved","state":"idle","epoch":"host","revision":2}),
+                )
+                .expect("activity frame"),
+            )
+            .expect("publish activity");
+        assert!(
+            matches!(bounded(watcher.recv(), cx).await.expect("unopened activity"),
+            SessionListUpdate::SessionState { session_id, snapshot: Some(snapshot) }
+                if session_id == child && snapshot.revision == 2 && snapshot.state == acp_thread::ReportedSessionState::Idle)
+        );
+
+        harness
+            .agent
+            .send_notification(GroupsChangedNotification {
+                project_key: "project".into(),
+            })
+            .expect("publish group change");
+        assert!(
+            matches!(bounded(watcher.recv(), cx).await.expect("group refresh"),
+            SessionListUpdate::GroupsChanged { project_key } if project_key == "project")
+        );
+
+        for archived in [true, false] {
+            let mutation = cx.update(|cx| {
+                weak.upgrade()
+                    .expect("list owner")
+                    .set_session_archived(&child, archived, cx)
+            });
+            let (request, response) = bounded(harness.archive_requests.recv(), cx)
+                .await
+                .expect("archive extension request");
+            assert_eq!(request.session_id, "saved");
+            assert_eq!(request.archived, archived);
+            response
+                .respond(json!({}))
+                .expect("archive acknowledgement");
+            bounded(mutation, cx).await.expect("archive mutation");
+        }
+
+        let _thread = harness.resumed_thread(None, cx).await;
+        harness.send_update(
+            "saved",
+            acp::SessionUpdate::SessionInfoUpdate(
+                acp::SessionInfoUpdate::new().title("Updated child"),
+            ),
+        );
+        let SessionListUpdate::SessionInfo { session_id, update } = bounded(watcher.recv(), cx)
+            .await
+            .expect("information patch")
+        else {
+            panic!("expected a session info update");
+        };
+        assert_eq!(session_id, child);
+        let mut information = AgentSessionInfo::new(child.clone());
+        information.apply_update(update);
+        assert_eq!(information.title.as_deref(), Some("Updated child"));
+
+        harness
+            .agent
+            .send_notification(SessionsChangedNotification {
+                session_id: child.to_string(),
+                change: SessionChange::Removed,
+            })
+            .expect("remove child");
+        assert!(
+            matches!(bounded(watcher.recv(), cx).await.expect("removal"),
+            SessionListUpdate::SessionRemoved { session_id } if session_id == child)
+        );
+    }
+
+    #[gpui::test]
+    async fn v2_gorynych_initial_attributes_and_steering_use_the_extension_wire(
+        cx: &mut TestAppContext,
+    ) {
+        use acp_thread::{SteeringError, SteeringOutcome};
+
+        let capabilities = session_capabilities().meta(acp::Meta::from_iter([(
+            "gorynych/sessionAttributes".into(),
+            json!(true),
+        )]));
+        let initialize = acp::InitializeResponse::new(
+            ProtocolVersion::V2,
+            acp::Implementation::new("gorynych", "1"),
+        )
+        .capabilities(capabilities)
+        .meta(acp::Meta::from_iter([(
+            "steering".into(),
+            json!({"supported":true}),
+        )]));
+        let harness =
+            SessionHarness::with_initialize_response(initialize, vec![], vec![], cx).await;
+        let attributes =
+            acp_thread::SessionAttributes::from_iter([("label".into(), json!("worker"))]);
+        let opening = cx.update(|cx| {
+            harness.client.clone().new_session_with_attributes(
+                harness.project.clone(),
+                PathList::new(&[session_path("a")]),
+                attributes.clone(),
+                cx,
+            )
+        });
+        let (request, _) = bounded(harness.new_requests.recv(), cx)
+            .await
+            .expect("session/new");
+        assert_eq!(
+            request
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("gorynych/attributes")),
+            Some(&json!(attributes))
+        );
+        harness
+            .new_responses
+            .try_send(Ok(initial_response()))
+            .expect("initial response");
+        let opened = bounded(opening, cx).await.expect("new session");
+        let session_id = opened.read_with(cx, |thread, _| thread.session_id().clone());
+
+        let steer = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                harness
+                    .client
+                    .steer(&session_id, vec!["steer".into()], "correlation".into(), cx)
+            })
+        };
+        let pending = steer(cx);
+        let (request, responder) = bounded(harness.steer_requests.recv(), cx)
+            .await
+            .expect("steer");
+        assert_eq!(
+            request.params()["_meta"],
+            json!({
+                "gorynych/promptId": "correlation",
+                "steering": { "idleBehavior": "promptRequired" }
+            })
+        );
+        responder
+            .respond(json!({"outcome":"injected"}))
+            .expect("accepted steer");
+        assert_eq!(
+            bounded(pending, cx).await.expect("steering result"),
+            SteeringOutcome::InjectedWithEcho
+        );
+
+        let pending = steer(cx);
+        let (_, responder) = bounded(harness.steer_requests.recv(), cx)
+            .await
+            .expect("second steer");
+        responder
+            .respond_with_error(
+                agent_client_protocol::Error::invalid_request()
+                    .data(json!({"gorynych/steerRefused":"turnNotSteerable"})),
+            )
+            .expect("steering refusal");
+        assert!(matches!(
+            bounded(pending, cx).await,
+            Err(SteeringError::Refused(_))
+        ));
+
+        let reopening = harness.reopen(false, cx);
+        let (_, responder) = bounded(harness.resume_requests.recv(), cx)
+            .await
+            .expect("resume");
+        harness.resume_state(acp::StateUpdate::Idle(acp::IdleStateUpdate::new()));
+        responder
+            .respond(
+                acp::ResumeSessionResponse::new().meta(acp::Meta::from_iter([
+                    ("gorynych/steering".into(), json!(false)),
+                    ("gorynych/interactivity".into(), json!("read-only")),
+                ])),
+            )
+            .expect("resume capabilities");
+        let read_only = bounded(reopening, cx).await.expect("resumed session");
+        read_only.read_with(cx, |thread, cx| {
+            assert!(thread.interactivity().is_read_only());
+            assert!(!harness.client.supports_steering(thread.session_id(), cx));
+        });
+        harness.send_update(
+            "saved",
+            acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().meta(
+                acp::Meta::from_iter([("gorynych/interactivity".into(), json!("full"))]),
+            )),
+        );
+        harness.drain_updates(cx).await;
+        assert!(!read_only.read_with(cx, |thread, _| thread.interactivity().is_read_only()));
     }
 
     #[gpui::test]
