@@ -18,7 +18,7 @@ use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::{
     Agent, Client, HandleDispatchFrom, JsonRpcRequest, Lines,
     v1::{Builder, ConnectionTo, Responder},
-    v2::Builder as V2Builder,
+    v2::{Builder as V2Builder, ConnectionTo as V2ConnectionTo},
 };
 use agent_client_protocol::{
     Handled, UntypedMessage,
@@ -55,7 +55,7 @@ use terminal::terminal_settings::{AlternateScroll, CursorShape};
 
 use crate::{CURSOR_ID, GEMINI_ID};
 
-mod session_list_changes;
+pub(super) mod session_list_changes;
 pub(crate) mod session_state;
 use session_list_changes::{handle_groups_changed, handle_sessions_changed};
 use session_state::{SessionStateExtension, handle_session_state_notification};
@@ -211,20 +211,20 @@ struct SessionConfigResponse {
     steering: Option<bool>,
 }
 
-fn steering_session_override(meta: Option<&acp::Meta>) -> Option<bool> {
+pub(super) fn steering_session_override(meta: Option<&acp::Meta>) -> Option<bool> {
     meta?
         .get("gorynych/steering")
         .map(|value| value.as_bool().unwrap_or(false))
 }
 
-fn steering_advertised(meta: Option<&acp::Meta>) -> bool {
+pub(super) fn steering_advertised(meta: Option<&acp::Meta>) -> bool {
     meta.and_then(|meta| meta.get("steering"))
         .and_then(|steering| steering.get("supported"))
         .and_then(serde_json::Value::as_bool)
         == Some(true)
 }
 
-fn steering_request(
+pub(super) fn steering_request(
     session_id: &acp_v2::SessionId,
     content: Vec<acp_v2::ContentBlock>,
     prompt_id: &str,
@@ -242,7 +242,7 @@ fn steering_request(
     })
 }
 
-fn steering_response(
+pub(super) fn steering_response(
     response: Result<serde_json::Value, agent_client_protocol::Error>,
 ) -> Result<SteeringOutcome, SteeringError> {
     match response {
@@ -329,8 +329,26 @@ impl ConfigOptions {
     }
 }
 
+#[derive(Clone)]
+enum SessionListConnection {
+    V1(ConnectionTo<Agent>),
+    V2(V2ConnectionTo<Agent>, mpsc::UnboundedSender<ForegroundWork>),
+}
+
+impl SessionListConnection {
+    async fn request<Request: JsonRpcRequest>(
+        &self,
+        request: Request,
+    ) -> Result<Request::Response, agent_client_protocol::Error> {
+        match self {
+            Self::V1(connection) => connection.send_request(request).block_task().await,
+            Self::V2(connection, _) => connection.send_request(request).block_task().await,
+        }
+    }
+}
+
 pub struct AcpSessionList {
-    connection: ConnectionTo<Agent>,
+    connection: SessionListConnection,
     sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
     supports_delete: bool,
     notifies_changes: bool,
@@ -346,6 +364,34 @@ pub struct AcpSessionList {
 impl AcpSessionList {
     fn new(
         connection: ConnectionTo<Agent>,
+        sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
+        supports_delete: bool,
+    ) -> Self {
+        Self::with_connection(
+            SessionListConnection::V1(connection),
+            sessions,
+            supports_delete,
+        )
+    }
+
+    pub(super) fn new_v2(
+        connection: V2ConnectionTo<Agent>,
+        dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
+        sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
+        response: &acp_v2::InitializeResponse,
+    ) -> Option<Rc<Self>> {
+        let session = response.capabilities.session.as_ref()?;
+        let mut list = Self::with_connection(
+            SessionListConnection::V2(connection, dispatch_tx),
+            sessions,
+            session.delete.is_some(),
+        );
+        list.configure_extensions(response.capabilities.meta.as_ref(), response.meta.as_ref());
+        Some(Rc::new(list))
+    }
+
+    fn with_connection(
+        connection: SessionListConnection,
         sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
         supports_delete: bool,
     ) -> Self {
@@ -365,6 +411,10 @@ impl AcpSessionList {
         }
     }
 
+    pub(super) fn disconnect(&self) {
+        self.updates_tx.close();
+    }
+
     fn notify_update(&self) {
         self.updates_tx
             .try_send(acp_thread::SessionListUpdate::Refresh)
@@ -376,6 +426,9 @@ impl AcpSessionList {
         session_id: acp_v2::SessionId,
         update: impl Into<acp_thread::AgentSessionInfoUpdate>,
     ) {
+        if self.updates_tx.receiver_count() <= 1 {
+            return;
+        }
         let update = update.into();
         self.updates_tx
             .try_send(acp_thread::SessionListUpdate::SessionInfo { session_id, update })
@@ -400,6 +453,15 @@ impl AcpSessionList {
 }
 
 impl AgentSessionList for AcpSessionList {
+    fn is_alive(&self) -> bool {
+        !self.updates_tx.is_closed()
+    }
+
+    fn reconciliation_interval(&self) -> Option<std::time::Duration> {
+        (matches!(self.connection, SessionListConnection::V2(..)) && self.notifies_changes)
+            .then_some(std::time::Duration::from_secs(10 * 60))
+    }
+
     fn service_id(&self) -> Option<&str> {
         self.service_id.as_deref()
     }
@@ -448,7 +510,12 @@ impl AgentSessionList for AcpSessionList {
         request: AgentSessionListRequest,
         cx: &mut App,
     ) -> Task<Result<AgentSessionListResponse>> {
-        let conn = self.connection.clone();
+        let conn = match &self.connection {
+            SessionListConnection::V1(connection) => connection.clone(),
+            SessionListConnection::V2(connection, dispatch_tx) => {
+                return super::v2::list_sessions(connection, dispatch_tx, request, cx);
+            }
+        };
         cx.foreground_executor().spawn(async move {
             let acp_request = acp::ListSessionsRequest::new()
                 .cwd(request.cwd)
@@ -491,7 +558,11 @@ impl AgentSessionList for AcpSessionList {
 
     fn delete_session(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> Task<Result<()>> {
         if !self.supports_delete() {
-            return Task::ready(Err(anyhow::anyhow!("delete_session not supported")));
+            let message = match self.connection {
+                SessionListConnection::V1(_) => "delete_session not supported",
+                SessionListConnection::V2(..) => "Deleting sessions is not supported",
+            };
+            return Task::ready(Err(anyhow!(message)));
         }
         if self
             .sessions
@@ -504,17 +575,31 @@ impl AgentSessionList for AcpSessionList {
 
         let conn = self.connection.clone();
         let updates_tx = self.updates_tx.clone();
-        let session_id = acp::SessionId::new(session_id.0.clone());
+        let session_id = session_id.clone();
         cx.foreground_executor().spawn(async move {
-            match conn
-                .send_request(acp::DeleteSessionRequest::new(session_id))
-                .block_task()
-                .await
-            {
-                Ok(_) => {}
-                Err(error)
-                    if error.code == agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND => {}
-                Err(error) => return Err(map_acp_error(error)),
+            let response = match conn {
+                SessionListConnection::V1(connection) => connection
+                    .send_request(acp::DeleteSessionRequest::new(acp::SessionId::new(
+                        session_id.0,
+                    )))
+                    .block_task()
+                    .await
+                    .map(|_| ())
+                    .map_err(map_acp_error),
+                SessionListConnection::V2(connection, dispatch_tx) => {
+                    super::AcpV2Connection::scoped_request(
+                        &connection,
+                        &dispatch_tx,
+                        acp_v2::DeleteSessionRequest::new(session_id),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            };
+            match response {
+                Ok(()) => {}
+                Err(error) if super::is_resource_not_found(&error) => {}
+                Err(error) => return Err(error),
             }
             updates_tx
                 .try_send(acp_thread::SessionListUpdate::Refresh)
@@ -527,6 +612,15 @@ impl AgentSessionList for AcpSessionList {
         &self,
         _cx: &mut App,
     ) -> Option<async_channel::Receiver<acp_thread::SessionListUpdate>> {
+        if matches!(self.connection, SessionListConnection::V2(..))
+            && !(self.notifies_changes
+                || self.supports_session_state
+                || self.supports_groups
+                || self.supports_archive
+                || self.supports_session_attributes)
+        {
+            return None;
+        }
         Some(self.updates_rx.clone())
     }
 
@@ -929,29 +1023,10 @@ impl AcpConnection {
         {
             let mut list =
                 AcpSessionList::new(connection.clone(), sessions.clone(), agent_supports_delete);
-            list.notifies_changes = session_list_changes::advertises_sessions_changed(
-                &response.agent_capabilities,
+            list.configure_extensions(
+                response.agent_capabilities.meta.as_ref(),
                 response.meta.as_ref(),
             );
-            list.supports_archive = session_list_changes::advertises_archive(
-                &response.agent_capabilities,
-                response.meta.as_ref(),
-            );
-            list.supports_session_state = reports_session_state;
-            list.supports_session_attributes = session_list_changes::advertises_extension(
-                &response.agent_capabilities,
-                "gorynych/sessionAttributes",
-            );
-            list.supports_groups = session_list_changes::advertises_extension(
-                &response.agent_capabilities,
-                "gorynych/groups",
-            );
-            list.service_id = response
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.get("gorynych/serviceId"))
-                .and_then(|value| value.as_str())
-                .map(str::to_owned);
             let list = Rc::new(list);
             *client_session_list.borrow_mut() = Some(list.clone());
             Some(list)

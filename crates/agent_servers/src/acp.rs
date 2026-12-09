@@ -18,7 +18,8 @@ pub use v1::{AcpConnection, AcpSessionList, GEMINI_TERMINAL_AUTH_METHOD_ID};
 pub use v2::AcpV2Connection;
 
 use acp_thread::{
-    AcpThread, AuthRequired, ElicitationStore, LoadError, elicitation::ElicitationRequest,
+    AcpThread, AgentSessionList as _, AuthRequired, ElicitationStore, LoadError,
+    elicitation::ElicitationRequest,
 };
 use action_log::ActionLog;
 use agent_client_protocol::{
@@ -325,6 +326,9 @@ impl ForegroundWorkItem for ClientDisconnectWork {
             pending.borrow_mut().clear();
         }
         context.session_state.borrow_mut().clear();
+        if let Some(list) = context.session_list.borrow_mut().take() {
+            list.disconnect();
+        }
         let threads = context
             .sessions
             .borrow()
@@ -680,7 +684,52 @@ fn with_v2_client_ingress<Handler: HandleDispatchFrom<Agent>>(
         let dispatch = dispatch.clone();
         move |notification, encoded_bytes| dispatch(notification.into(), encoded_bytes)
     });
+    use v1::session_list_changes::{handle_groups_changed, handle_sessions_changed};
+    use v1::session_state::parse_notification as parse_list_activity;
+
     with_v2_session_notifications(builder, dispatch)
+        .on_receive_notification(
+            {
+                let dispatch_sender = dispatch_sender.clone();
+                async move |notification, _connection| {
+                    enqueue_notification(&dispatch_sender, notification, handle_sessions_changed);
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            {
+                let dispatch_sender = dispatch_sender.clone();
+                async move |notification, _connection| {
+                    enqueue_notification(&dispatch_sender, notification, handle_groups_changed);
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            {
+                let dispatch_sender = dispatch_sender.clone();
+                async move |message: UntypedMessage, connection: V2ConnectionTo<Agent>| {
+                    if message.method() != acp_thread::SESSION_STATE_NOTIFICATION_METHOD {
+                        return Ok(Handled::No {
+                            message: (message, connection),
+                            retry: false,
+                        });
+                    }
+                    if let Some(notification) = parse_list_activity(&message) {
+                        enqueue_notification(
+                            &dispatch_sender,
+                            notification,
+                            handle_v2_list_activity,
+                        );
+                    }
+                    Ok(Handled::Yes)
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
         .on_receive_notification(
             {
                 let dispatch_sender = dispatch_sender.clone();
@@ -735,6 +784,20 @@ fn with_v2_client_ingress<Handler: HandleDispatchFrom<Agent>>(
             },
             agent_client_protocol::on_receive_notification!(),
         )
+}
+
+fn handle_v2_list_activity(
+    notification: v1::session_state::SessionStateNotification,
+    _cx: &mut AsyncApp,
+    context: &ClientContext,
+) {
+    // The aggregate snapshot describes sidebar activity, including unopened sessions.
+    // The thread's foreground state comes from its standard state_update stream.
+    if let Some(list) = context.session_list.borrow().as_ref()
+        && list.supports_session_state()
+    {
+        list.send_state_update(notification.session_id, notification.snapshot);
+    }
 }
 
 fn terminal_auth_task_id(agent_id: &AgentId, method_id: &acp_v2::AuthMethodId) -> String {
@@ -1049,6 +1112,12 @@ fn apply_v2_session_notification(
         };
         *config_options.config_options.borrow_mut() = update.config_options.clone();
         config_options.tx.borrow_mut().send(()).log_err();
+    }
+    if let InboundSessionUpdate::SessionInfo(update) = &notification.update
+        && let Some(interactivity) =
+            acp_thread::interactivity::interactivity_from_meta(update.meta.as_opt_ref().flatten())
+    {
+        thread.update(cx, |thread, cx| thread.set_interactivity(interactivity, cx))?;
     }
     thread.update(cx, |thread, cx| notification.apply(thread, cx))?
 }
