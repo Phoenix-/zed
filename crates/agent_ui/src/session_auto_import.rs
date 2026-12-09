@@ -495,7 +495,11 @@ impl SessionAutoImport {
 
         let mut unwatched = Vec::new();
         self.watchers.retain(|watcher| {
-            let keep = watcher.session_list.strong_count() > 0 && enabled.contains(&watcher.source);
+            let keep = enabled.contains(&watcher.source)
+                && watcher
+                    .session_list
+                    .upgrade()
+                    .is_some_and(|list| list.is_alive());
             if !keep {
                 unwatched.push(watcher.source.clone());
             }
@@ -533,6 +537,11 @@ impl SessionAutoImport {
                     AgentConnectionEntry::Connecting { .. }
                     | AgentConnectionEntry::Error { .. } => None,
                 });
+            let session_list = connection
+                .as_ref()
+                .and_then(Option::as_ref)
+                .and_then(|connection| connection.session_list(cx));
+            let dead = session_list.as_ref().is_some_and(|list| !list.is_alive());
             let requested_here = self
                 .pending_connections
                 .iter()
@@ -545,9 +554,9 @@ impl SessionAutoImport {
                 });
             }
 
-            match connection {
-                Some(Some(connection)) => {
-                    if let Some(session_list) = connection.session_list(cx) {
+            match connection.filter(|_| !dead) {
+                Some(Some(_)) => {
+                    if let Some(session_list) = session_list {
                         self.watch(
                             source.agent_id.clone(),
                             remote_connection.clone(),
@@ -562,7 +571,7 @@ impl SessionAutoImport {
                 }
                 Some(None) => {}
                 None => {
-                    if requested_here {
+                    if requested_here && !dead {
                         // The store drops entries whose connection failed.
                         log::warn!("Connecting to {source} to import its sessions failed");
                     }
@@ -635,7 +644,9 @@ impl SessionAutoImport {
         let server = agent.server(<dyn Fs>::global(cx), ThreadStore::global(cx));
         self.pending_connections.push((source, store.downgrade()));
         store.update(cx, |store, cx| {
-            store.request_connection(agent, server, cx);
+            // A disconnected list can outlive EOF in an open thread. Replace
+            // the cached connection while letting that thread retain its own reference.
+            store.restart_connection(agent, server, cx);
         });
     }
 
@@ -1423,6 +1434,7 @@ async fn watch_session_list(
     }
 
     let mut needs_listing = true;
+    let mut next_poll = poll_interval.map(|interval| cx.background_executor().now() + interval);
     loop {
         if needs_listing {
             needs_listing = false;
@@ -1446,9 +1458,10 @@ async fn watch_session_list(
             }
         }
 
-        let update = match next_event(updates.as_ref(), poll_interval, cx).await {
+        let update = match next_event(updates.as_ref(), next_poll, cx).await {
             WatchEvent::Closed => break,
             WatchEvent::Poll => {
+                next_poll = poll_interval.map(|interval| cx.background_executor().now() + interval);
                 needs_listing = true;
                 continue;
             }
@@ -1535,7 +1548,7 @@ enum WatchEvent {
 
 async fn next_event(
     updates: Option<&async_channel::Receiver<SessionListUpdate>>,
-    poll_interval: Option<Duration>,
+    next_poll: Option<Instant>,
     cx: &AsyncApp,
 ) -> WatchEvent {
     let update = async {
@@ -1548,16 +1561,20 @@ async fn next_event(
         }
     };
     let poll = async {
-        match poll_interval {
-            Some(poll_interval) => {
-                cx.background_executor().timer(poll_interval).await;
+        match next_poll {
+            Some(next_poll) => {
+                let executor = cx.background_executor();
+                let remaining = next_poll.saturating_duration_since(executor.now());
+                if !remaining.is_zero() {
+                    executor.timer(remaining).await;
+                }
                 WatchEvent::Poll
             }
             None => futures::future::pending().await,
         }
     };
     futures::pin_mut!(update, poll);
-    futures::future::select(update, poll).await.factor_first().0
+    futures::future::select(poll, update).await.factor_first().0
 }
 
 async fn list_all_sessions(
@@ -1727,8 +1744,11 @@ impl SessionAutoImportDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acp_thread::AgentSessionListResponse;
+    use acp_thread::{AcpThread, AgentConnection, AgentSessionListResponse};
+    use agent_servers::{AgentServer, AgentServerDelegate};
     use gpui::TestAppContext;
+    use project::Project;
+    use settings::Settings as _;
     use std::{
         any::Any,
         cell::{Cell, RefCell},
@@ -1879,6 +1899,75 @@ mod tests {
             }
             self.set_archived(&session_id.0, archived);
             Task::ready(Ok(()))
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    #[derive(Clone)]
+    struct ListedTestConnection(Rc<FakeSessionList>);
+
+    impl Global for ListedTestConnection {}
+
+    impl AgentConnection for ListedTestConnection {
+        fn agent_id(&self) -> AgentId {
+            "stub".into()
+        }
+
+        fn telemetry_id(&self) -> SharedString {
+            "stub".into()
+        }
+
+        fn new_session(
+            self: Rc<Self>,
+            _project: Entity<Project>,
+            _work_dirs: PathList,
+            _cx: &mut App,
+        ) -> Task<Result<Entity<AcpThread>>> {
+            unreachable!("the importer only lists sessions")
+        }
+
+        fn auth_methods(&self) -> &[acp::AuthMethod] {
+            &[]
+        }
+
+        fn authenticate(&self, _method: acp::AuthMethodId, _cx: &mut App) -> Task<Result<()>> {
+            unreachable!("the importer does not authenticate")
+        }
+
+        fn cancel(&self, _id: &acp::SessionId, _cx: &mut App) -> Result<()> {
+            unreachable!("the importer does not prompt")
+        }
+
+        fn session_list(&self, _cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
+            Some(self.0.clone())
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    struct ListedTestAgent;
+
+    impl AgentServer for ListedTestAgent {
+        fn logo(&self) -> ui::IconName {
+            ui::IconName::ZedAgent
+        }
+
+        fn agent_id(&self) -> AgentId {
+            "stub".into()
+        }
+
+        fn connect(
+            &self,
+            _delegate: AgentServerDelegate,
+            _project: Entity<Project>,
+            cx: &mut App,
+        ) -> Task<Result<Rc<dyn AgentConnection>>> {
+            Task::ready(Ok(Rc::new(cx.global::<ListedTestConnection>().clone())))
         }
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
@@ -2509,11 +2598,18 @@ mod tests {
         list.sessions
             .borrow_mut()
             .push(session("s2", "Second", "/project", 2));
+        // Keep the watch busy with updates that don't invalidate the list.
+        for _ in 1..5 {
+            cx.executor().advance_clock(POLL_INTERVAL);
+            list.send(SessionListUpdate::SessionState {
+                session_id: "s1".into(),
+                snapshot: None,
+            });
+            cx.run_until_parked();
+            assert_eq!(list.list_calls.get(), 1);
+            assert!(thread("s2", cx).is_none());
+        }
         cx.executor().advance_clock(POLL_INTERVAL);
-        cx.run_until_parked();
-        assert_eq!(list.list_calls.get(), 1);
-        assert!(thread("s2", cx).is_none());
-        cx.executor().advance_clock(interval - POLL_INTERVAL);
         cx.run_until_parked();
         assert_eq!(list.list_calls.get(), 2);
         assert!(thread("s2", cx).is_some());
@@ -2536,6 +2632,75 @@ mod tests {
         assert_eq!(old.list_calls.get(), 1);
         assert_eq!(new.list_calls.get(), 1);
         assert!(thread("s2", cx).is_some());
+    }
+
+    #[gpui::test]
+    async fn test_sync_store_reconnects_a_cached_connection_after_its_list_closes(
+        cx: &mut TestAppContext,
+    ) {
+        let auto_import = init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let list = FakeSessionList::new(true, vec![session("s1", "First", "/project", 1)]);
+        cx.update(|cx| {
+            <dyn Fs>::set_global(fs.clone(), cx);
+            ThreadStore::init_global(cx);
+            cx.set_global(ListedTestConnection(list.clone()));
+        });
+        let project = Project::test(fs, [], cx).await;
+        cx.update(|cx| {
+            let enabled = settings::CustomAgentServerSettings::Custom {
+                path: PathBuf::from("stub"),
+                args: vec![],
+                env: Default::default(),
+                default_mode: None,
+                default_config_options: Default::default(),
+                favorite_config_option_values: Default::default(),
+                auto_import_sessions: Some(true),
+            };
+            AllAgentServersSettings::override_global(
+                AllAgentServersSettings(HashMap::from_iter([("stub".into(), enabled.into())])),
+                cx,
+            );
+        });
+        // Seed the initial connection before the importer observes the new store.
+        let (store, original) = cx.update(|cx| {
+            let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+            let original = store.update(cx, |store, cx| {
+                store.request_connection(Agent::Stub, Rc::new(ListedTestAgent), cx)
+            });
+            (store, original)
+        });
+        let _retained_connection = original
+            .read_with(cx, |entry, _| entry.wait_for_connection())
+            .await
+            .expect("the original connection started");
+
+        cx.run_until_parked();
+        let source = SessionSource::local("stub".into());
+        assert_eq!(
+            cx.read(|cx| SessionAutoImport::store_sources(&store, cx).1),
+            vec![source.clone()],
+            "the project has the enabled auto-import agent"
+        );
+        assert!(auto_import.read_with(cx, |this, _| this.is_watching(&source)));
+        assert_eq!(list.list_calls.get(), 1);
+        assert!(thread_of("stub", "s1", cx).is_some());
+
+        list.disconnected.set(true);
+        list.updates_tx.close();
+        cx.run_until_parked();
+
+        let replacement = store.read_with(cx, |store, _| {
+            store
+                .entry(&Agent::Stub)
+                .expect("a replacement was requested")
+                .clone()
+        });
+        assert_ne!(replacement, original);
+        assert!(replacement.read_with(cx, |entry, _| matches!(
+            entry,
+            AgentConnectionEntry::Connected(_)
+        )));
     }
 
     fn with_parent(mut session: AgentSessionInfo, parent: &str) -> AgentSessionInfo {
