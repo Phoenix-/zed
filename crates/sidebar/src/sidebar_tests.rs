@@ -5490,6 +5490,53 @@ async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut T
 }
 
 #[gpui::test]
+async fn test_archive_thread_when_checkout_and_main_are_missing(cx: &mut TestAppContext) {
+    let (active_project, _fs) = init_test_project_with_git("/active", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(active_project, window, cx));
+    let key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/missing-main")]));
+    multi_workspace.update(cx, |mw, cx| {
+        mw.restore_project_groups(
+            vec![workspace::SerializedProjectGroupState {
+                key,
+                expanded: true,
+            }],
+            cx,
+        );
+    });
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let session_id = acp::SessionId::new(Arc::from("missing-checkout-thread"));
+    save_thread_metadata_with_main_paths(
+        "missing-checkout-thread",
+        "Missing checkout",
+        PathList::new(&[PathBuf::from("/missing-checkout")]),
+        PathList::new(&[PathBuf::from("/missing-main")]),
+        Utc::now(),
+        cx,
+    );
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.session_id.as_ref() == Some(&session_id) && matches!(thread.workspace, ThreadEntryWorkspace::Closed { .. }))));
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.archive_thread(&session_id, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&session_id)
+            .map(|thread| thread.archived)),
+        Some(true)
+    );
+    assert_eq!(
+        multi_workspace.read_with(cx, |mw, _| mw.workspaces().count()),
+        1
+    );
+}
+
+#[gpui::test]
 async fn test_archive_thread_with_deleted_closed_linked_worktree(cx: &mut TestAppContext) {
     let (main_project, _fs) = init_test_project_with_git("/project", cx).await;
     main_project
@@ -10976,6 +11023,569 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
         "restore should succeed when branch does not exist: {:?}",
         result.err()
     );
+}
+
+#[gpui::test]
+async fn test_delta_migration_only_changes_discovered_roots(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(util::path!("/repo"), serde_json::json!({
+        ".git": {"HEAD": "ref: refs/heads/main\n"},
+        ".delta": {
+            "clones": {"a": {"repo.git": {"HEAD": "ref: refs/heads/feature\n", "config": "[core]\n\tbare = false\n", "delta": {"copy-baseline": ""}, "objects": {"info": {"alternates": format!("{}\n", util::path!("/repo/.git/objects"))}}}}},
+            "worktrees": {"a": {"repo": {".git": format!("gitdir: {}\n", util::path!("/repo/.delta/clones/a/repo.git"))}}}
+        }
+    })).await;
+    fs.insert_tree(util::path!("/missing"), serde_json::json!({}))
+        .await;
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let checkout = PathBuf::from(util::path!("/repo/.delta/worktrees/a/repo"));
+    let missing = PathBuf::from(util::path!("/missing"));
+    let project = project::Project::test(fs, [checkout.as_path(), missing.as_path()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    let git_paths = project.read_with(cx, |project, cx| project.git_worktree_paths(cx));
+    let git_main = git_paths
+        .ordered_pairs()
+        .find(|(_, folder)| **folder == checkout)
+        .expect("git checkout")
+        .0
+        .clone();
+    let grouping_hint = WorktreePaths::from_path_lists(
+        PathList::new(&[
+            PathBuf::from(util::path!("/repo")),
+            PathBuf::from(util::path!("/restored")),
+        ]),
+        PathList::new(&[&checkout, &missing]),
+    )
+    .expect("hints");
+    project.update(cx, |project, _| {
+        project.set_restored_worktree_paths(grouping_hint)
+    });
+    let descriptor = project::DeltaClone {
+        path: PathBuf::from(util::path!("/other/.delta/clones/b/repo.git")),
+        is_linked_worktree: true,
+        checkout_path: Some(missing.clone()),
+    };
+    let paths = WorktreePaths::from_path_lists(
+        PathList::new(&[git_main, PathBuf::from(util::path!("/other"))]),
+        PathList::new(&[&checkout, &missing]),
+    )
+    .expect("saved paths")
+    .with_delta_clones([(missing.clone(), descriptor.clone())]);
+    save_thread_metadata_with_worktree_paths("mixed-roots", "Thread", paths, Utc::now(), cx);
+    let unrelated = WorktreePaths::from_path_lists(
+        PathList::new(&[
+            PathBuf::from(util::path!("/unrelated")),
+            PathBuf::from(util::path!("/other")),
+        ]),
+        PathList::new(&[&checkout, &missing]),
+    )
+    .expect("unrelated paths")
+    .with_delta_clones([(checkout.clone(), descriptor.clone())]);
+    save_thread_metadata_with_worktree_paths(
+        "unrelated-main",
+        "Other",
+        unrelated.clone(),
+        Utc::now(),
+        cx,
+    );
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.move_saved_entries_of_open_checkouts(&multi_workspace, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let store = ThreadMetadataStore::global(cx);
+        let thread = store
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new("mixed-roots"))
+            .expect("thread");
+        assert!(
+            thread.worktree_paths.ordered_pairs().any(
+                |(main, folder)| folder == &checkout && main == Path::new(util::path!("/repo"))
+            )
+        );
+        assert!(
+            thread.worktree_paths.ordered_pairs().any(
+                |(main, folder)| folder == &missing && main == Path::new(util::path!("/other"))
+            )
+        );
+        assert_eq!(
+            thread.worktree_paths.delta_clone(&missing),
+            Some(&descriptor)
+        );
+        let unrelated_thread = store
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new("unrelated-main"))
+            .expect("unrelated thread");
+        assert_eq!(unrelated_thread.worktree_paths, unrelated);
+    });
+}
+
+#[gpui::test]
+async fn test_restored_hint_without_git_does_not_migrate_saved_delta_rows(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/checkout", serde_json::json!({})).await;
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let project = project::Project::test(fs, ["/checkout".as_ref()], cx).await;
+    let folder = PathBuf::from("/checkout");
+    let restored =
+        WorktreePaths::from_path_lists(PathList::new(&["/restored"]), PathList::new(&[&folder]))
+            .expect("restored paths");
+    project.update(cx, |project, _| {
+        project.set_restored_worktree_paths(restored)
+    });
+    let descriptor = project::DeltaClone {
+        path: PathBuf::from("/other/.delta/clones/a/repo.git"),
+        is_linked_worktree: true,
+        checkout_path: Some(folder.clone()),
+    };
+    let saved =
+        WorktreePaths::from_path_lists(PathList::new(&["/other"]), PathList::new(&[&folder]))
+            .expect("saved paths")
+            .with_delta_clones([(folder.clone(), descriptor.clone())]);
+    save_thread_metadata_with_worktree_paths(
+        "unrelated-delta",
+        "Thread",
+        saved.clone(),
+        Utc::now(),
+        cx,
+    );
+    let terminal_id = agent_ui::TerminalId::test_new();
+    cx.update(|cx| {
+        TerminalThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.save(
+                TerminalThreadMetadata {
+                    terminal_id,
+                    title: "Terminal".into(),
+                    custom_title: None,
+                    created_at: Utc::now(),
+                    worktree_paths: saved.clone(),
+                    remote_connection: None,
+                    working_directory: None,
+                },
+                cx,
+            );
+        })
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.move_saved_entries_of_open_checkouts(&multi_workspace, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let thread_store = ThreadMetadataStore::global(cx);
+        let thread = thread_store
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new("unrelated-delta"))
+            .expect("thread");
+        assert_eq!(thread.worktree_paths, saved);
+        assert_eq!(
+            thread.worktree_paths.delta_clone(&folder),
+            Some(&descriptor)
+        );
+        let terminal_store = TerminalThreadMetadataStore::global(cx);
+        let terminal = terminal_store
+            .read(cx)
+            .entry(terminal_id)
+            .expect("terminal");
+        assert_eq!(terminal.worktree_paths, saved);
+        assert_eq!(
+            terminal.worktree_paths.delta_clone(&folder),
+            Some(&descriptor)
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_restore_linked_worktree_thread_after_git_disappears(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(util::path!("/repo"), serde_json::json!({".git": {"worktrees": {"feature": {"commondir": "../../", "HEAD": "ref: refs/heads/feature"}}}})).await;
+    fs.insert_tree(
+        util::path!("/checkout"),
+        serde_json::json!({".git": format!("gitdir: {}", util::path!("/repo/.git/worktrees/feature"))}),
+    )
+    .await;
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let project = project::Project::test(fs.clone(), [util::path!("/checkout").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    let session_id = acp::SessionId::new(Arc::from("cold-start-thread"));
+    let (app_state, workspace_id) = {
+        let (multi_workspace, window_cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let _sidebar = setup_sidebar(&multi_workspace, window_cx);
+        let workspace = multi_workspace.read_with(window_cx, |multi_workspace, _| {
+            multi_workspace.workspace().clone()
+        });
+        workspace.update(window_cx, |workspace, _| workspace.set_random_database_id());
+        let workspace_id = workspace.read_with(window_cx, |workspace, _| {
+            workspace.database_id().expect("workspace id")
+        });
+        let app_state =
+            workspace.read_with(window_cx, |workspace, _| workspace.app_state().clone());
+        save_thread_metadata(
+            session_id.clone(),
+            Some("Thread".into()),
+            Utc::now(),
+            None,
+            None,
+            &project,
+            window_cx,
+        );
+        window_cx.run_until_parked();
+        workspace
+            .update_in(window_cx, |workspace, window, cx| {
+                workspace.serialize_for_test(window, cx)
+            })
+            .await;
+        window_cx.update(|window, _| window.remove_window());
+        drop(workspace);
+        drop(multi_workspace);
+        (app_state, workspace_id)
+    };
+    drop(project);
+    fs.remove_file(
+        Path::new(util::path!("/checkout/.git")),
+        fs::RemoveOptions::default(),
+    )
+    .await
+    .expect("remove git metadata");
+    let session = workspace::SessionWorkspace {
+        workspace_id,
+        location: workspace::SerializedWorkspaceLocation::Local,
+        paths: PathList::new(&[PathBuf::from(util::path!("/checkout"))]),
+        window_id: None,
+    };
+    let window = cx
+        .update(|cx| workspace::open_saved_workspace(&session, app_state, false, cx))
+        .await
+        .expect("restore workspace");
+    let (restored, sidebar) = window
+        .update(cx, |multi_workspace, window, cx| {
+            let entity = cx.entity();
+            let restored = multi_workspace.workspace().clone();
+            let sidebar = cx.new(|cx| Sidebar::new(entity, window, cx));
+            multi_workspace.register_sidebar(sidebar.clone(), cx);
+            multi_workspace.toggle_sidebar(window, cx);
+            (restored, sidebar)
+        })
+        .expect("restore sidebar");
+    assert_eq!(
+        restored.read_with(cx, |workspace, _| workspace.database_id()),
+        Some(workspace_id)
+    );
+    let project = restored.read_with(cx, |workspace, _| workspace.project().clone());
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.update(|cx| {
+        let store = ThreadMetadataStore::global(cx);
+        let thread_id = store
+            .read(cx)
+            .entry_by_session(&session_id)
+            .expect("thread")
+            .thread_id;
+        store.update(cx, |store, cx| {
+            store.update_worktree_paths(&[thread_id], &project, cx)
+        });
+        assert_eq!(
+            store
+                .read(cx)
+                .entry_by_session(&session_id)
+                .expect("thread")
+                .main_worktree_paths()
+                .paths(),
+            &[PathBuf::from(util::path!("/repo"))]
+        );
+    });
+    window
+        .update(cx, |_, window, cx| {
+            restored.update(cx, |workspace, cx| workspace.serialize_for_test(window, cx))
+        })
+        .expect("serialize")
+        .await;
+    let database = cx.update(|cx| workspace::WorkspaceDb::global(cx));
+    let recent = database
+        .recent_project_workspaces_ungrouped(fs.as_ref())
+        .await
+        .expect("recent workspaces");
+    assert_eq!(
+        recent
+            .iter()
+            .find(|recent| recent.workspace_id == workspace_id)
+            .expect("saved workspace")
+            .identity_paths
+            .paths(),
+        &[PathBuf::from(util::path!("/repo"))]
+    );
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+    let keys = window
+        .update(cx, |multi_workspace, _, _| {
+            multi_workspace.project_group_keys()
+        })
+        .expect("group keys");
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::ProjectHeader { key, .. } if key.path_list().paths() == [PathBuf::from(util::path!("/repo"))])), "keys: {keys:?}");
+        let mut current_group = None;
+        let mut thread_group = None;
+        for entry in &sidebar.contents.entries {
+            match entry {
+                ListEntry::ProjectHeader { key, .. } => current_group = Some(key),
+                ListEntry::Thread(thread) if thread.metadata.session_id.as_ref() == Some(&session_id) => thread_group = current_group,
+                _ => {}
+            }
+        }
+        assert_eq!(thread_group.map(|key| key.path_list().paths()), Some([PathBuf::from(util::path!("/repo"))].as_slice()));
+    });
+}
+
+#[gpui::test]
+async fn test_thread_metadata_retains_saved_identity_without_workspace_hint(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/checkout", serde_json::json!({})).await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let project = project::Project::test(fs.clone(), ["/checkout".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let group_key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/repo")]));
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        multi_workspace.restore_project_groups(
+            vec![workspace::SerializedProjectGroupState {
+                key: group_key.clone(),
+                expanded: true,
+            }],
+            cx,
+        );
+    });
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let session_id = acp::SessionId::new(Arc::from("saved-identity"));
+    save_thread_metadata_with_main_paths(
+        "saved-identity",
+        "Thread",
+        PathList::new(&[PathBuf::from("/checkout")]),
+        PathList::new(&[PathBuf::from("/repo")]),
+        Utc::now(),
+        cx,
+    );
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let store = ThreadMetadataStore::global(cx);
+        let id = store
+            .read(cx)
+            .entry_by_session(&session_id)
+            .expect("saved thread")
+            .thread_id;
+        store.update(cx, |store, cx| {
+            store.update_worktree_paths(&[id], &project, cx)
+        });
+        assert_eq!(
+            store
+                .read(cx)
+                .entry_by_session(&session_id)
+                .expect("saved thread")
+                .main_worktree_paths()
+                .paths(),
+            &[PathBuf::from("/repo")]
+        );
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.entries.iter().any(
+            |entry| matches!(entry, ListEntry::ProjectHeader { key, .. } if key == &group_key)
+        ));
+    });
+    fs.insert_tree("/checkout/.git", serde_json::json!({}))
+        .await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let store = ThreadMetadataStore::global(cx);
+        let id = store
+            .read(cx)
+            .entry_by_session(&session_id)
+            .expect("saved thread")
+            .thread_id;
+        store.update(cx, |store, cx| {
+            store.update_worktree_paths(&[id], &project, cx)
+        });
+        assert_eq!(
+            store
+                .read(cx)
+                .entry_by_session(&session_id)
+                .expect("saved thread")
+                .main_worktree_paths()
+                .paths(),
+            &[PathBuf::from("/checkout")]
+        );
+    });
+    fs.remove_dir(
+        Path::new("/checkout/.git"),
+        fs::RemoveOptions {
+            recursive: true,
+            ignore_if_not_exists: false,
+        },
+    )
+    .await
+    .expect("remove new repository");
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let store = ThreadMetadataStore::global(cx);
+        let id = store
+            .read(cx)
+            .entry_by_session(&session_id)
+            .expect("saved thread")
+            .thread_id;
+        store.update(cx, |store, cx| {
+            store.update_worktree_paths(&[id], &project, cx)
+        });
+        assert_eq!(
+            store
+                .read(cx)
+                .entry_by_session(&session_id)
+                .expect("saved thread")
+                .main_worktree_paths()
+                .paths(),
+            &[PathBuf::from("/checkout")]
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_linked_worktree_keeps_project_identity_when_git_disappears(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/project",
+        serde_json::json!({".git": {"worktrees": {"feature": {"commondir": "../../", "HEAD": "ref: refs/heads/feature"}}}}),
+    ).await;
+    fs.insert_tree(
+        "/worktree",
+        serde_json::json!({".git": "gitdir: /project/.git/worktrees/feature"}),
+    )
+    .await;
+    fs.add_linked_worktree_for_repo(
+        Path::new("/project/.git"),
+        false,
+        git::repository::Worktree {
+            path: PathBuf::from("/worktree"),
+            ref_name: Some("refs/heads/feature".into()),
+            sha: "original-sha".into(),
+            is_main: false,
+            is_bare: false,
+        },
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let project = project::Project::test(fs.clone(), ["/worktree".as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let _sidebar = setup_sidebar(&multi_workspace, cx);
+    let session_id = acp::SessionId::new(Arc::from("lost-git-thread"));
+    save_thread_metadata(
+        session_id.clone(),
+        Some("Thread".into()),
+        Utc::now(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        project.read_with(cx, |project, cx| project
+            .worktree_paths(cx)
+            .main_worktree_path_list()
+            .paths()
+            .to_vec()),
+        vec![PathBuf::from("/project")]
+    );
+
+    fs.remove_file(Path::new("/worktree/.git"), fs::RemoveOptions::default())
+        .await
+        .unwrap();
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.run_until_parked();
+    assert!(
+        project.read_with(cx, |project, cx| project.visible_worktrees(cx).all(
+            |worktree| worktree
+                .read(cx)
+                .snapshot()
+                .root_repo_common_dir()
+                .is_none()
+        ))
+    );
+    assert_eq!(
+        project.read_with(cx, |project, cx| project
+            .worktree_paths(cx)
+            .main_worktree_path_list()
+            .paths()
+            .to_vec()),
+        vec![PathBuf::from("/project")]
+    );
+    cx.update(|_window, cx| {
+        let store = ThreadMetadataStore::global(cx);
+        assert_eq!(
+            store
+                .read(cx)
+                .entry_by_session(&session_id)
+                .expect("thread metadata")
+                .main_worktree_paths()
+                .paths(),
+            &[PathBuf::from("/project")]
+        );
+    });
+    fs.insert_tree("/worktree/.git", serde_json::json!({}))
+        .await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.run_until_parked();
+    assert_eq!(
+        project.read_with(cx, |project, cx| project
+            .worktree_paths(cx)
+            .main_worktree_path_list()
+            .paths()
+            .to_vec()),
+        vec![PathBuf::from("/worktree")]
+    );
+    cx.update(|_window, cx| {
+        let store = ThreadMetadataStore::global(cx);
+        assert_eq!(
+            store
+                .read(cx)
+                .entry_by_session(&session_id)
+                .expect("thread metadata")
+                .main_worktree_paths()
+                .paths(),
+            &[PathBuf::from("/worktree")]
+        );
+    });
 }
 
 #[gpui::test]
