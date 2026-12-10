@@ -1138,7 +1138,7 @@ impl ThreadMetadataStore {
     pub fn update_worktree_paths(
         &mut self,
         thread_ids: &[ThreadId],
-        project: &Entity<project::Project>,
+        worktree_paths: WorktreePaths,
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
@@ -1146,13 +1146,6 @@ impl ThreadMetadataStore {
             let Some(thread) = self.threads.get(&thread_id) else {
                 continue;
             };
-            let project = project.read(cx);
-            let worktree_paths =
-                if thread.matches_remote_connection(project.remote_connection_options(cx)) {
-                    project.worktree_paths_with_fallback(&thread.worktree_paths, cx)
-                } else {
-                    project.worktree_paths(cx)
-                };
             if thread.worktree_paths == worktree_paths {
                 continue;
             }
@@ -1163,7 +1156,7 @@ impl ThreadMetadataStore {
                 continue;
             }
             self.save_internal(ThreadMetadata {
-                worktree_paths,
+                worktree_paths: worktree_paths.clone(),
                 ..thread.clone()
             });
             changed = true;
@@ -1819,13 +1812,7 @@ impl ThreadMetadataStore {
                 )
             } else {
                 let project = thread_ref.project().read(cx);
-                let worktree_paths = if let Some(existing) = existing_thread.filter(|thread| {
-                    thread.matches_remote_connection(project.remote_connection_options(cx))
-                }) {
-                    project.worktree_paths_with_fallback(&existing.worktree_paths, cx)
-                } else {
-                    project.worktree_paths(cx)
-                };
+                let worktree_paths = project.worktree_paths(cx);
                 let remote_connection = project.remote_connection_options(cx).cloned();
 
                 (worktree_paths, remote_connection)
@@ -2980,9 +2967,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree("/project", serde_json::json!({ "file.txt": "" }))
             .await;
-        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
         let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let workspace = multi_workspace
             .read_with(cx, |mw, _| mw.workspace().clone())
             .unwrap();
@@ -3026,24 +3013,10 @@ mod tests {
             store.update_working_directories(id, paths, cx)
         });
         check(&mut vcx);
-        fs.insert_tree("/worktree", serde_json::json!({})).await;
-        project
-            .update(cx, |project, cx| {
-                project.find_or_create_worktree(Path::new("/worktree"), true, cx)
-            })
-            .await
-            .expect("add worktree");
+        let paths = WorktreePaths::from_folder_paths(&PathList::new(&[Path::new("/worktree")]));
         store.update(&mut vcx, |store, cx| {
-            store.update_worktree_paths(&[id], &project, cx)
+            store.update_worktree_paths(&[id], paths, cx)
         });
-        assert!(store.read_with(&vcx, |store, _| {
-            store.entry(id).is_some_and(|metadata| {
-                metadata
-                    .folder_paths()
-                    .paths()
-                    .contains(&PathBuf::from("/worktree"))
-            })
-        }));
         check(&mut vcx);
         store.update(&mut vcx, |store, cx| {
             store.mutate_thread_paths(
@@ -4411,100 +4384,6 @@ mod tests {
              ThreadStore::reload has not yet completed, but got {} entries",
             list.len()
         );
-    }
-
-    #[gpui::test]
-    async fn test_root_thread_update_preserves_saved_delta_without_git(cx: &mut TestAppContext) {
-        init_test(cx);
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree("/checkout", serde_json::json!({})).await;
-        let project = Project::test(fs.clone(), [Path::new("/checkout")], cx).await;
-        let folder = PathBuf::from("/checkout");
-        let saved_paths =
-            WorktreePaths::from_path_lists(PathList::new(&["/repo"]), PathList::new(&[&folder]))
-                .expect("paths");
-        project.update(cx, |project, _| {
-            project.set_restored_worktree_paths(saved_paths.clone())
-        });
-        let delta_clone = project::DeltaClone {
-            path: PathBuf::from("/repo/.delta/clones/a/repo.git"),
-            is_linked_worktree: true,
-            checkout_path: Some(folder.clone()),
-        };
-        let (panel, mut vcx) = setup_panel_with_project(project.clone(), cx);
-        crate::test_support::open_thread_with_connection(
-            &panel,
-            StubAgentConnection::new(),
-            &mut vcx,
-        );
-        let thread = panel.read_with(&vcx, |panel, cx| {
-            panel.active_agent_thread(cx).expect("thread")
-        });
-        let thread_id = crate::test_support::active_thread_id(&panel, &vcx);
-        thread.update_in(&mut vcx, |thread, _, cx| {
-            thread.push_user_content_block(None, "Hello".into(), cx)
-        });
-        vcx.run_until_parked();
-        cx.update(|cx| {
-            let store = ThreadMetadataStore::global(cx);
-            let mut metadata = store.read(cx).entry(thread_id).expect("metadata").clone();
-            metadata.worktree_paths = saved_paths
-                .clone()
-                .with_delta_clones([(folder.clone(), delta_clone.clone())]);
-            store.update(cx, |store, cx| store.save(metadata, cx));
-        });
-        thread.update_in(&mut vcx, |thread, _, cx| {
-            thread.set_title("Updated".into(), cx).detach()
-        });
-        vcx.run_until_parked();
-        cx.read(|cx| {
-            let store = ThreadMetadataStore::global(cx).read(cx);
-            let metadata = store.entry(thread_id).expect("metadata");
-            assert_eq!(metadata.title.as_deref(), Some("Updated"));
-            assert_eq!(
-                metadata.worktree_paths.delta_clone(&folder),
-                Some(&delta_clone)
-            );
-        });
-        let different_clone = project::DeltaClone {
-            path: PathBuf::from("/repo/.delta/clones/other/repo.git"),
-            is_linked_worktree: false,
-            checkout_path: None,
-        };
-        project.update(cx, |project, _| {
-            project.set_restored_worktree_paths(
-                saved_paths.with_delta_clones([(folder.clone(), different_clone)]),
-            );
-        });
-        thread.update_in(&mut vcx, |thread, _, cx| {
-            thread.set_title("Updated again".into(), cx).detach()
-        });
-        vcx.run_until_parked();
-        cx.read(|cx| {
-            let store = ThreadMetadataStore::global(cx).read(cx);
-            let metadata = store.entry(thread_id).expect("metadata");
-            assert_eq!(metadata.title.as_deref(), Some("Updated again"));
-            assert_eq!(
-                metadata.worktree_paths.delta_clone(&folder),
-                Some(&delta_clone)
-            );
-        });
-        fs.insert_tree("/checkout/.git", serde_json::json!({}))
-            .await;
-        project
-            .update(cx, |project, cx| project.git_scans_complete(cx))
-            .await;
-        vcx.run_until_parked();
-        thread.update_in(&mut vcx, |thread, _, cx| {
-            thread.set_title("Git discovered".into(), cx).detach()
-        });
-        vcx.run_until_parked();
-        cx.read(|cx| {
-            let store = ThreadMetadataStore::global(cx).read(cx);
-            let metadata = store.entry(thread_id).expect("metadata");
-            assert_eq!(metadata.title.as_deref(), Some("Git discovered"));
-            assert_eq!(metadata.worktree_paths.delta_clone(&folder), None);
-        });
     }
 
     #[gpui::test]

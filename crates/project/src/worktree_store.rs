@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use collections::{HashMap, HashSet};
+use collections::HashMap;
 use fs::{Fs, copy_recursive};
 use futures::{FutureExt, future::Shared};
 use gpui::{
@@ -1571,84 +1571,21 @@ impl WorktreeStore {
         }
     }
 
-    pub(crate) fn paths(
-        &self,
-        previous: &WorktreePaths,
-        hints: &[&WorktreePaths],
-        known_git_folders: &HashSet<PathBuf>,
-        cx: &App,
-    ) -> WorktreePaths {
-        self.worktree_paths(true, previous, hints, known_git_folders, cx)
+    pub(crate) fn paths(&self, cx: &App) -> WorktreePaths {
+        self.worktree_paths(true, cx)
     }
 
-    pub(crate) fn git_paths(&self, previous: &WorktreePaths, cx: &App) -> WorktreePaths {
-        self.worktree_paths(false, previous, &[], &HashSet::default(), cx)
+    pub(crate) fn git_paths(&self, cx: &App) -> WorktreePaths {
+        self.worktree_paths(false, cx)
     }
 
-    fn worktree_paths(
-        &self,
-        group_by_source: bool,
-        previous: &WorktreePaths,
-        hints: &[&WorktreePaths],
-        known_git_folders: &HashSet<PathBuf>,
-        cx: &App,
-    ) -> WorktreePaths {
+    fn worktree_paths(&self, group_by_source: bool, cx: &App) -> WorktreePaths {
         let mut delta_clones = BTreeMap::new();
         let (mains, folders): (Vec<PathBuf>, Vec<PathBuf>) = self
             .visible_worktrees(cx)
             .map(|worktree| {
                 let snapshot = worktree.read(cx).snapshot();
                 let folder_path = snapshot.abs_path().to_path_buf();
-                // A missing Git directory does not establish a new project identity.
-                if snapshot.root_repo_common_dir().is_none() {
-                    if known_git_folders.contains(&folder_path)
-                        && let Some((main_path, _)) = previous
-                            .ordered_pairs()
-                            .find(|(_, folder)| **folder == folder_path)
-                    {
-                        if let Some(delta_clone) = previous.delta_clone(&folder_path) {
-                            delta_clones.insert(folder_path.clone(), delta_clone.clone());
-                        }
-                        return (main_path.clone(), folder_path);
-                    }
-                    let mut candidates = std::iter::once(previous).chain(hints.iter().copied());
-                    let known = candidates
-                        .clone()
-                        .find_map(|paths| {
-                            paths
-                                .ordered_pairs()
-                                .find(|(main, folder)| {
-                                    **folder == folder_path && **main != folder_path
-                                })
-                                .map(|(main, _)| (paths, main))
-                        })
-                        .or_else(|| {
-                            candidates.find_map(|paths| {
-                                paths
-                                    .ordered_pairs()
-                                    .find(|(_, folder)| **folder == folder_path)
-                                    .map(|(main, _)| (paths, main))
-                            })
-                        });
-                    if let Some((paths, main_path)) = known {
-                        let delta_clone = hints
-                            .iter()
-                            .rev()
-                            .find_map(|hint| {
-                                hint.ordered_pairs()
-                                    .any(|(main, folder)| {
-                                        main == main_path && *folder == folder_path
-                                    })
-                                    .then(|| hint.delta_clone(&folder_path))
-                                    .flatten()
-                            })
-                            .or_else(|| paths.delta_clone(&folder_path));
-                        if let Some(delta_clone) = delta_clone {
-                            delta_clones.insert(folder_path.clone(), delta_clone.clone());
-                        }
-                        return (main_path.clone(), folder_path);
-                    }
-                }
                 let main_path =
                     snapshot
                         .root_repo_common_dir()
