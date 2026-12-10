@@ -2254,6 +2254,43 @@ impl Sidebar {
             })
         };
 
+        // A collapsed group must not claim a row that an expanded group can show.
+        let mut expanded_thread_ids = HashSet::new();
+        if query.is_empty() && groups.iter().any(|group| !group.expanded) {
+            let thread_store = ThreadMetadataStore::global(cx);
+            let thread_store = thread_store.read(cx);
+            for group in groups.iter().filter(|group| group.expanded) {
+                let group_key = &group.key;
+                if group_key.path_list().is_empty() {
+                    continue;
+                }
+                let host = group_key.host();
+                expanded_thread_ids.extend(
+                    thread_store
+                        .entries_for_main_worktree_path(group_key.path_list(), host)
+                        .chain(thread_store.entries_for_path(group_key.path_list(), host))
+                        .map(|thread| thread.thread_id),
+                );
+                for workspace in &group.workspaces {
+                    let paths = workspace_path_list(workspace, cx);
+                    if !paths.is_empty() {
+                        expanded_thread_ids.extend(
+                            thread_store
+                                .entries_for_path(&paths, host)
+                                .map(|thread| thread.thread_id),
+                        );
+                    }
+                }
+                for paths in linked_worktree_path_lists_for_workspaces(&group.workspaces, cx) {
+                    expanded_thread_ids.extend(
+                        thread_store
+                            .entries_for_path(&paths, host)
+                            .map(|thread| thread.thread_id),
+                    );
+                }
+            }
+        }
+
         let mut group_rows = Vec::new();
         for group in &groups {
             let group_key = &group.key;
@@ -2386,7 +2423,9 @@ impl Sidebar {
                     .entries_for_main_worktree_path(group_key.path_list(), group_host)
                     .cloned()
                 {
-                    if !seen_thread_ids.insert(row.thread_id) {
+                    if (is_collapsed && expanded_thread_ids.contains(&row.thread_id))
+                        || !seen_thread_ids.insert(row.thread_id)
+                    {
                         continue;
                     }
                     let workspace = resolve_workspace(row.folder_paths());
@@ -2402,7 +2441,9 @@ impl Sidebar {
                     .entries_for_path(group_key.path_list(), group_host)
                     .cloned()
                 {
-                    if !seen_thread_ids.insert(row.thread_id) {
+                    if (is_collapsed && expanded_thread_ids.contains(&row.thread_id))
+                        || !seen_thread_ids.insert(row.thread_id)
+                    {
                         continue;
                     }
                     let workspace = resolve_workspace(row.folder_paths());
@@ -2430,7 +2471,9 @@ impl Sidebar {
                         .entries_for_path(&ws_paths, group_host)
                         .cloned()
                     {
-                        if !seen_thread_ids.insert(row.thread_id) {
+                        if (is_collapsed && expanded_thread_ids.contains(&row.thread_id))
+                            || !seen_thread_ids.insert(row.thread_id)
+                        {
                             continue;
                         }
                         threads.push(make_thread_entry(
@@ -2447,7 +2490,9 @@ impl Sidebar {
                         .entries_for_path(worktree_path_list, group_host)
                         .cloned()
                     {
-                        if !seen_thread_ids.insert(row.thread_id) {
+                        if (is_collapsed && expanded_thread_ids.contains(&row.thread_id))
+                            || !seen_thread_ids.insert(row.thread_id)
+                        {
                             continue;
                         }
                         threads.push(make_thread_entry(

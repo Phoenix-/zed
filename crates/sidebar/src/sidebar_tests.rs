@@ -18622,6 +18622,58 @@ fn save_minute_thread(
 }
 
 #[gpui::test]
+async fn test_expanded_project_claims_thread_before_collapsed_stale_identity(
+    cx: &mut TestAppContext,
+) {
+    let (fs, project_b) = init_multi_project_test(&["/project-b", "/project-a"], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_b.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace_a = add_test_project("/project-a", &fs, &multi_workspace, cx).await;
+    let project_b_key = project_b.read_with(cx, |project, cx| project.project_group_key(cx));
+    let project_a_key = workspace_a.read_with(cx, |workspace, cx| workspace.project_group_key(cx));
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        multi_workspace.move_project_group_up(&project_b_key, cx);
+    });
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        let groups = multi_workspace.project_groups(cx);
+        assert_eq!(groups.first().map(|group| &group.key), Some(&project_b_key));
+    });
+    save_thread_metadata_with_main_paths(
+        "stale-identity",
+        "Stale identity",
+        PathList::new(&[PathBuf::from("/project-a")]),
+        PathList::new(&[PathBuf::from("/project-b")]),
+        Utc::now(),
+        cx,
+    );
+    save_minute_thread("collapsed-only", "Collapsed only", 1, &project_b, cx);
+    let thread_id = thread_id_for_session("stale-identity", cx);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_collapse(&project_b_key, window, cx);
+    });
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry,
+            ListEntry::ProjectHeader { key, has_threads: true, .. } if key == &project_b_key
+        )));
+        let mut current_group = None;
+        let mut found = false;
+        for entry in &sidebar.contents.entries {
+            match entry {
+                ListEntry::ProjectHeader { key, .. } => current_group = Some(key),
+                ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id => {
+                    assert_eq!(current_group, Some(&project_a_key));
+                    assert!(matches!(&thread.workspace, ThreadEntryWorkspace::Open(workspace) if workspace == &workspace_a));
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(found, "thread should be visible under the expanded project");
+    });
+}
+
+#[gpui::test]
 async fn test_regroup_preserves_keyboard_selection_and_skips_unslotted_rows(
     cx: &mut TestAppContext,
 ) {
