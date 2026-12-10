@@ -1258,7 +1258,7 @@ impl Sidebar {
                     this.schedule_update_entries(false, cx);
                 }
                 ProjectEvent::WorktreePathsChanged { old_worktree_paths } => {
-                    this.move_entry_paths(project, old_worktree_paths, cx);
+                    this.move_entry_paths(project, old_worktree_paths, None, cx);
                     this.schedule_update_entries(false, cx);
                 }
                 _ => {}
@@ -1311,6 +1311,7 @@ impl Sidebar {
         &mut self,
         project: &Entity<project::Project>,
         old_paths: &WorktreePaths,
+        delta_folders: Option<&HashSet<PathBuf>>,
         cx: &mut Context<Self>,
     ) {
         if project.read(cx).is_via_collab() {
@@ -1323,6 +1324,9 @@ impl Sidebar {
         let added_pairs: Vec<_> = new_paths
             .ordered_pairs()
             .filter(|(main, folder)| {
+                if delta_folders.is_some_and(|folders| !folders.contains(*folder)) {
+                    return false;
+                }
                 !old_paths
                     .ordered_pairs()
                     .any(|(old_main, old_folder)| old_main == *main && old_folder == *folder)
@@ -1341,7 +1345,7 @@ impl Sidebar {
         let removed_folder_paths: Vec<PathBuf> = old_folder_paths
             .paths()
             .iter()
-            .filter(|p| !new_folder_paths.paths().contains(p))
+            .filter(|p| delta_folders.is_none() && !new_folder_paths.paths().contains(p))
             .cloned()
             .collect();
 
@@ -1352,6 +1356,17 @@ impl Sidebar {
         let remote_connection = project.read(cx).remote_connection_options(cx).cloned();
         let apply_path_changes = |paths: &mut WorktreePaths| {
             for (main_path, folder_path, clone) in &added_pairs {
+                if delta_folders.is_some()
+                    && !paths.ordered_pairs().any(|(saved_main, saved_folder)| {
+                        saved_folder == folder_path
+                            && (saved_main == main_path
+                                || old_paths.ordered_pairs().any(|(old_main, old_folder)| {
+                                    old_folder == folder_path && old_main == saved_main
+                                }))
+                    })
+                {
+                    continue;
+                }
                 paths.add_path(main_path, folder_path);
                 paths.set_delta_clone(folder_path, clone.clone());
             }
@@ -1388,9 +1403,21 @@ impl Sidebar {
             .map(|workspace| workspace.read(cx).project().clone())
             .collect::<Vec<_>>();
         for project in projects {
-            let git_worktree_paths = project.read(cx).git_worktree_paths(cx);
-            if git_worktree_paths != project.read(cx).worktree_paths(cx) {
-                self.move_entry_paths(&project, &git_worktree_paths, cx);
+            let project_ref = project.read(cx);
+            let git_worktree_paths = project_ref.git_worktree_paths(cx);
+            let grouped_paths = project_ref.worktree_paths(cx);
+            let delta_folders: HashSet<_> = project_ref
+                .visible_worktrees(cx)
+                .filter_map(|worktree| {
+                    let snapshot = worktree.read(cx).snapshot();
+                    (snapshot.root_repo_common_dir().is_some()
+                        && snapshot.root_repo_source_common_dir().is_some()
+                        && grouped_paths.delta_clone(snapshot.abs_path()).is_some())
+                    .then(|| snapshot.abs_path().to_path_buf())
+                })
+                .collect();
+            if !delta_folders.is_empty() {
+                self.move_entry_paths(&project, &git_worktree_paths, Some(&delta_folders), cx);
             }
         }
     }

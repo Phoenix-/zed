@@ -2271,6 +2271,20 @@ impl Workspace {
                 paths_to_open = paths.ordered_paths().cloned().collect();
             }
 
+            // A missing .git may mean either worktree cleanup or an intentional
+            // conversion to a non-Git folder. Keep the saved grouping across
+            // restarts until Git discovery supplies a new identity.
+            if let Some(saved) = serialized_workspace.as_ref()
+                && let Some(identity_paths) = saved.identity_paths.as_ref()
+                && let Some(paths) = project::WorktreePaths::from_path_lists(
+                    identity_paths.clone(),
+                    saved.paths.clone(),
+                )
+                .log_err()
+            {
+                project_handle.update(cx, |project, _| project.set_restored_worktree_paths(paths));
+            }
+
             // Get project paths for all of the abs_paths
             let mut project_paths: Vec<(PathBuf, Option<ProjectPath>)> =
                 Vec::with_capacity(paths_to_open.len());
@@ -8862,6 +8876,11 @@ impl Workspace {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_random_database_id(&mut self) {
         self.database_id = Some(WorkspaceId(Uuid::new_v4().as_u64_pair().0 as i64));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn serialize_for_test(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+        self.serialize_workspace_internal(window, cx)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -20197,6 +20216,111 @@ mod tests {
             cx.set_global(db::AppDatabase::test_new());
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
+    }
+
+    #[gpui::test]
+    async fn test_restore_workspace_identity_after_git_disappears(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/repo"), json!({".git": {"worktrees": {"feature": {"commondir": "../../", "HEAD": "ref: refs/heads/feature"}}}})).await;
+        fs.insert_tree(
+            path!("/checkout"),
+            json!({".git": "gitdir: /repo/.git/worktrees/feature"}),
+        )
+        .await;
+        cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+        let project = Project::test(fs.clone(), [path!("/checkout").as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (database, workspace_id, app_state, saved) = {
+            let (workspace, window_cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            let database = window_cx.update(|_, cx| WorkspaceDb::global(cx));
+            let workspace_id = database.next_id().await.expect("workspace id");
+            let app_state =
+                workspace.read_with(window_cx, |workspace, _| workspace.app_state().clone());
+            workspace.update(window_cx, |workspace, _| {
+                workspace.set_database_id(workspace_id)
+            });
+            workspace
+                .update_in(window_cx, |workspace, window, cx| {
+                    workspace.serialize_workspace_internal(window, cx)
+                })
+                .await;
+            let saved = database
+                .workspace_for_id(workspace_id)
+                .expect("saved workspace");
+            window_cx.update(|window, _| window.remove_window());
+            drop(workspace);
+            (database, workspace_id, app_state, saved)
+        };
+        assert_eq!(
+            saved.identity_paths.as_ref().expect("identity").paths(),
+            &[PathBuf::from(path!("/repo"))]
+        );
+        fs.remove_file(
+            Path::new(path!("/checkout/.git")),
+            fs::RemoveOptions::default(),
+        )
+        .await
+        .expect("remove git metadata");
+        let session = SessionWorkspace {
+            workspace_id,
+            location: SerializedWorkspaceLocation::Local,
+            paths: saved.paths,
+            window_id: None,
+        };
+        let window = cx
+            .update(|cx| open_saved_workspace(&session, app_state, false, cx))
+            .await
+            .expect("restore workspace");
+        let restored = window
+            .update(cx, |multi_workspace, _, _| {
+                multi_workspace.workspace().clone()
+            })
+            .expect("restored window");
+        let project = restored.read_with(cx, |workspace, _| workspace.project().clone());
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        assert_eq!(
+            project.read_with(cx, |project, cx| project
+                .worktree_paths(cx)
+                .main_worktree_path_list()
+                .paths()
+                .to_vec()),
+            vec![PathBuf::from(path!("/repo"))]
+        );
+        assert_eq!(
+            restored.read_with(cx, |workspace, cx| workspace.project_group_key(cx)),
+            ProjectGroupKey::new(None, PathList::new(&[path!("/repo")]))
+        );
+        assert_eq!(
+            project.read_with(cx, |project, cx| project
+                .git_worktree_paths(cx)
+                .main_worktree_path_list()
+                .paths()
+                .to_vec()),
+            vec![PathBuf::from(path!("/checkout"))]
+        );
+        window
+            .update(cx, |_, window, cx| {
+                restored.update(cx, |workspace, cx| {
+                    workspace.serialize_workspace_internal(window, cx)
+                })
+            })
+            .expect("serialize restored workspace")
+            .await;
+        assert_eq!(
+            database
+                .workspace_for_id(workspace_id)
+                .expect("restored saved workspace")
+                .identity_paths
+                .expect("identity")
+                .paths(),
+            &[PathBuf::from(path!("/repo"))]
+        );
     }
 
     #[gpui::test]

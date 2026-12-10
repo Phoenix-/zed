@@ -4484,7 +4484,6 @@ impl AgentPanel {
 
     fn update_thread_work_dirs(&self, cx: &mut Context<Self>) {
         let new_work_dirs = self.project.read(cx).default_path_list(cx);
-        let new_worktree_paths = self.project.read(cx).worktree_paths(cx);
 
         if let Some(conversation_view) = self.active_conversation_view() {
             conversation_view.update(cx, |conversation_view, cx| {
@@ -4512,7 +4511,7 @@ impl AgentPanel {
         }
         if !thread_ids.is_empty() {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                store.update_worktree_paths(&thread_ids, new_worktree_paths, cx);
+                store.update_worktree_paths(&thread_ids, &self.project, cx);
             });
         }
     }
