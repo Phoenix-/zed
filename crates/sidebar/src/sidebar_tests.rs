@@ -18622,6 +18622,318 @@ fn save_minute_thread(
 }
 
 #[gpui::test]
+async fn test_cross_project_children_keep_their_workspace(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    for path in [
+        "/parent-project",
+        "/child-project",
+        "/grandchild-project",
+        "/unopened-project",
+    ] {
+        fs.insert_tree(path, serde_json::json!({})).await;
+    }
+    cx.update(|cx| {
+        <dyn Fs>::set_global(fs.clone(), cx);
+        agent_ui::thread_parent_store::ThreadParentStore::init_global(cx);
+        agent_ui::session_activity_store::init(cx);
+    });
+    let parent_project = project::Project::test(fs.clone(), ["/parent-project".as_ref()], cx).await;
+    let child_project = project::Project::test(fs.clone(), ["/child-project".as_ref()], cx).await;
+    let grandchild_project =
+        project::Project::test(fs.clone(), ["/grandchild-project".as_ref()], cx).await;
+    let (multi_workspace, cx) = cx
+        .add_window_view(|window, cx| MultiWorkspace::test_new(parent_project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let child_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(child_project.clone(), window, cx)
+    });
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(grandchild_project.clone(), window, cx)
+    });
+    save_minute_thread("parent", "Parent", 1, &parent_project, cx);
+    save_minute_thread("child", "Child", 2, &child_project, cx);
+    save_minute_thread("grandchild", "Grandchild", 3, &grandchild_project, cx);
+    let unopened_paths = PathList::new(&[PathBuf::from("/unopened-project")]);
+    save_thread_metadata_with_main_paths(
+        "leaf",
+        "Leaf",
+        unopened_paths.clone(),
+        unopened_paths.clone(),
+        Utc::now(),
+        cx,
+    );
+    set_thread_parent("child", "parent", cx);
+    set_thread_parent("grandchild", "child", cx);
+    set_thread_parent("leaf", "grandchild", cx);
+    cx.update(|_, cx| {
+        SessionActivityStore::try_global(cx)
+            .expect("activity")
+            .update(cx, |store, cx| {
+                store.set_live_snapshot(
+                    &SessionSource::local(agent::ZED_AGENT_ID.clone()),
+                    acp::SessionId::new("child"),
+                    SessionStateSnapshot::from_value(&serde_json::json!({
+                        "state": "running", "epoch": "test", "revision": 1
+                    })),
+                    cx,
+                );
+            });
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+
+    let parent_id = thread_id_for_session("parent", cx);
+    let child_id = thread_id_for_session("child", cx);
+    let grandchild_id = thread_id_for_session("grandchild", cx);
+    let leaf_id = thread_id_for_session("leaf", cx);
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert_eq!(
+            sidebar
+                .contents
+                .thread_tree
+                .get(&parent_id)
+                .expect("parent")
+                .depth,
+            0
+        );
+        assert_eq!(
+            sidebar
+                .contents
+                .thread_tree
+                .get(&child_id)
+                .expect("child")
+                .depth,
+            1
+        );
+        assert_eq!(
+            sidebar
+                .contents
+                .thread_tree
+                .get(&grandchild_id)
+                .expect("grandchild")
+                .depth,
+            2
+        );
+        assert_eq!(
+            sidebar
+                .contents
+                .display_origin_labels
+                .get(&child_id)
+                .map(|name| name.as_ref()),
+            Some("child-project")
+        );
+        assert_eq!(
+            sidebar
+                .contents
+                .display_origin_labels
+                .get(&grandchild_id)
+                .map(|name| name.as_ref()),
+            Some("grandchild-project")
+        );
+        assert_eq!(sidebar.contents.thread_tree.get(&leaf_id).expect("leaf").depth, 3);
+        assert_eq!(sidebar.contents.display_origin_labels.get(&leaf_id).map(|name| name.as_ref()), Some("unopened-project"));
+        let leaf = sidebar.contents.entries.iter().find_map(|entry| match entry {
+            ListEntry::Thread(thread) if thread.metadata.thread_id == leaf_id => Some(thread),
+            _ => None,
+        }).expect("leaf");
+        assert!(matches!(&leaf.workspace,
+            ThreadEntryWorkspace::Closed { folder_paths, project_group_key }
+                if folder_paths == &unopened_paths && project_group_key.path_list() == &unopened_paths
+        ));
+        assert!(sidebar.mru_entries_for_switcher(cx).iter().any(|entry| matches!(entry,
+            ThreadSwitcherEntry::Thread(thread)
+                if thread.metadata.thread_id == leaf_id
+                    && thread.project_name.as_deref() == Some("unopened-project")
+                    && matches!(&thread.workspace, ThreadEntryWorkspace::Closed { project_group_key, .. } if project_group_key.path_list() == &unopened_paths)
+        )));
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry,
+            ListEntry::ProjectHeader { label, has_running_threads: true, .. } if label.as_ref() == "parent-project"
+        )));
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry,
+            ListEntry::ProjectHeader { label, has_running_threads: false, .. } if label.as_ref() == "child-project"
+        )));
+    });
+
+    type_in_search(&sidebar, "Grandchild", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(
+            !sidebar
+                .contents
+                .display_origin_labels
+                .contains_key(&grandchild_id)
+        );
+        let header = sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader { key, .. } => Some(key),
+                _ => None,
+            })
+            .expect("matching project header");
+        assert_eq!(
+            header.path_list().paths(),
+            &[PathBuf::from("/grandchild-project")]
+        );
+    });
+    type_in_search(&sidebar, "", cx);
+
+    set_thread_parent("parent", "grandchild", cx);
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, _| {
+        for id in [parent_id, child_id, grandchild_id] {
+            assert_eq!(sidebar.contents.entries.iter().filter(|entry| {
+                matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == id)
+            }).count(), 1);
+        }
+    });
+    cx.update(|_, cx| {
+        agent_ui::thread_parent_store::ThreadParentStore::global(cx).update(cx, |store, cx| {
+            store.set_parent_session_id(
+                SessionSource::local(agent::ZED_AGENT_ID.clone()),
+                acp::SessionId::new("parent"),
+                None,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    cx.update(|_, cx| agent_ui::session_groups::init(cx));
+    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(SessionGroupTestList::default());
+    let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
+    let parent_key = parent_project.read_with(cx, |project, cx| {
+        session_project_key(&project.project_group_key(cx))
+    });
+    let child_key = child_project.read_with(cx, |project, cx| {
+        session_project_key(&project.project_group_key(cx))
+    });
+    cx.update(|_, cx| {
+        SessionGroups::try_global(cx)
+            .expect("groups")
+            .update(cx, |store, cx| {
+                store.register(source.clone(), &list, cx);
+                for (project_key, group_id) in
+                    [(&parent_key, "parent-group"), (&child_key, "child-group")]
+                {
+                    store.apply_group(
+                        "test-service",
+                        project_key,
+                        acp_thread::SessionGroup {
+                            group_id: group_id.into(),
+                            name: group_id.into(),
+                        },
+                        cx,
+                    );
+                }
+                for (session, project_key, group_id) in [
+                    ("parent", &parent_key, "parent-group"),
+                    ("child", &child_key, "child-group"),
+                ] {
+                    store.set_attributes(
+                        &source,
+                        acp::SessionId::new(session),
+                        serde_json::Map::from_iter([(
+                            "gorynych/group".into(),
+                            serde_json::json!({"projectKey":project_key,"groupId":group_id}),
+                        )]),
+                        cx,
+                    );
+                }
+            });
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, _| {
+        let group = sidebar.contents.entries.iter().position(|entry| {
+            matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key.group_id == "parent-group")
+        }).expect("parent group");
+        let parent = sidebar.contents.entries.iter().position(|entry| {
+            matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == parent_id)
+        }).expect("parent");
+        let child = sidebar.contents.entries.iter().position(|entry| {
+            matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == child_id)
+        }).expect("child");
+        let grandchild = sidebar.contents.entries.iter().position(|entry| {
+            matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == grandchild_id)
+        }).expect("grandchild");
+        let leaf = sidebar.contents.entries.iter().position(|entry| {
+            matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == leaf_id)
+        }).expect("leaf");
+        assert_eq!((parent, child, grandchild, leaf), (group + 1, group + 2, group + 3, group + 4));
+    });
+
+    let leaf_selection = sidebar.read_with(cx, |sidebar, cx| {
+        sidebar
+            .mru_entries_for_switcher(cx)
+            .into_iter()
+            .find_map(|entry| match entry {
+                ThreadSwitcherEntry::Thread(thread) if thread.metadata.thread_id == leaf_id => {
+                    Some(ThreadSwitcherSelection::Thread {
+                        metadata: thread.metadata,
+                        workspace: thread.workspace,
+                    })
+                }
+                _ => None,
+            })
+            .expect("leaf in switcher")
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.confirm_switcher_selection(&leaf_selection, window, cx);
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_eq!(
+            PathList::new(&multi_workspace.workspace().read(cx).root_paths(cx)),
+            unopened_paths
+        );
+    });
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.selection = sidebar.contents.entries.iter().position(|entry| {
+            matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == child_id)
+        });
+        sidebar.confirm(&Confirm, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone()),
+        child_workspace
+    );
+
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.archive(parent_id, None, cx));
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(
+            !sidebar
+                .contents
+                .display_origin_labels
+                .contains_key(&child_id)
+        );
+        assert_eq!(
+            sidebar
+                .contents
+                .thread_tree
+                .get(&child_id)
+                .expect("child")
+                .depth,
+            0
+        );
+        assert_eq!(
+            sidebar
+                .contents
+                .thread_tree
+                .get(&grandchild_id)
+                .expect("grandchild")
+                .depth,
+            1
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_child_threads_nest_under_their_parents(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
     cx.update(agent_ui::thread_parent_store::ThreadParentStore::init_global);
@@ -18889,9 +19201,21 @@ async fn test_child_threads_in_another_project_show_their_parent(cx: &mut TestAp
 
     let entries = visible_entries_as_strings(&sidebar, cx);
     assert!(
-        entries.contains(&"  Coder in project B (from Coordinator)".to_string()),
+        entries.contains(&"    Coder in project B".to_string()),
         "{entries:#?}"
     );
+    let child_id = thread_id_for_session("remote-coder", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(
+            sidebar.contents.display_origin_labels.get(&child_id).map(|name| name.as_ref()),
+            Some("project-b")
+        );
+        let child = sidebar.contents.entries.iter().find_map(|entry| match entry {
+            ListEntry::Thread(thread) if thread.metadata.thread_id == child_id => Some(thread),
+            _ => None,
+        }).expect("child row");
+        assert!(matches!(&child.workspace, ThreadEntryWorkspace::Open(workspace) if *workspace == workspace_b));
+    });
     assert!(
         entries.contains(&"  v Coordinator".to_string())
             && entries.contains(&"    Coder".to_string()),

@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 
 use agent_client_protocol::v2::schema as acp;
 use agent_ui::{
-    ThreadId, session_auto_import::SessionSource, thread_metadata_store::ThreadMetadataStore,
+    ThreadId,
+    session_auto_import::SessionSource,
+    thread_metadata_store::{ThreadMetadata, ThreadMetadataStore},
     thread_parent_store::ThreadParentStore,
 };
 use chrono::{DateTime, Utc};
@@ -36,6 +38,7 @@ pub(crate) struct ThreadTreeRow {
 
 pub(crate) struct TreeNode {
     pub agent_id: Option<AgentId>,
+    pub host: Option<String>,
     pub service_id: Option<String>,
     pub session_id: Option<acp::SessionId>,
     pub parent_session_id: Option<acp::SessionId>,
@@ -67,6 +70,7 @@ fn resolve_parent(
         .iter()
         .copied()
         .filter(|candidate| *candidate != index)
+        .filter(|candidate| nodes[*candidate].host == node.host)
         .filter(
             |candidate| match (&node.service_id, &nodes[*candidate].service_id) {
                 (Some(child), Some(parent)) => child == parent,
@@ -112,6 +116,42 @@ fn resolved_parents(nodes: &[TreeNode]) -> Vec<Option<usize>> {
     }
 
     parents
+}
+
+pub(crate) fn nodes_for_threads(
+    threads: &[std::sync::Arc<crate::ThreadEntry>],
+    cx: &App,
+) -> Vec<TreeNode> {
+    let parent_store = ThreadParentStore::try_global(cx);
+    let groups = agent_ui::session_groups::SessionGroups::try_global(cx);
+    threads
+        .iter()
+        .map(|thread| {
+            let source = SessionSource::of_thread(&thread.metadata);
+            TreeNode {
+                agent_id: Some(thread.metadata.agent_id.clone()),
+                host: thread
+                    .metadata
+                    .remote_connection
+                    .as_ref()
+                    .map(remote::remote_connection_persistence_key),
+                service_id: groups
+                    .as_ref()
+                    .and_then(|store| store.read(cx).list_for_source(&source))
+                    .and_then(|list| list.service_id().map(str::to_owned)),
+                session_id: thread.metadata.session_id.clone(),
+                parent_session_id: thread.metadata.session_id.as_ref().and_then(|session_id| {
+                    parent_store
+                        .as_ref()?
+                        .read(cx)
+                        .parent_session_id(&source, session_id)
+                        .cloned()
+                }),
+                sort_time: Sidebar::thread_display_time(&thread.metadata),
+                collapsed: false,
+            }
+        })
+        .collect()
 }
 
 /// Membership must follow parents before search or collapse can hide those parents.
@@ -237,6 +277,11 @@ pub(crate) fn nest_group_rows(
         .map(|entry| match entry {
             ListEntry::Thread(thread) => TreeNode {
                 agent_id: Some(thread.metadata.agent_id.clone()),
+                host: thread
+                    .metadata
+                    .remote_connection
+                    .as_ref()
+                    .map(remote::remote_connection_persistence_key),
                 service_id: agent_ui::session_groups::SessionGroups::try_global(cx)
                     .and_then(|store| {
                         store
@@ -255,6 +300,7 @@ pub(crate) fn nest_group_rows(
             },
             ListEntry::Terminal(terminal) => TreeNode {
                 agent_id: None,
+                host: None,
                 service_id: None,
                 session_id: None,
                 parent_session_id: None,
@@ -263,6 +309,7 @@ pub(crate) fn nest_group_rows(
             },
             ListEntry::ProjectHeader { .. } | ListEntry::SessionGroupHeader { .. } => TreeNode {
                 agent_id: None,
+                host: None,
                 service_id: None,
                 session_id: None,
                 parent_session_id: None,
@@ -288,13 +335,7 @@ pub(crate) fn nest_group_rows(
                 .detached
                 .then(|| nodes[placement.index].parent_session_id.as_ref())
                 .flatten()
-                .map(|parent| {
-                    parent_hint(parent_title(
-                        metadata_store,
-                        &thread.metadata.agent_id,
-                        parent,
-                    ))
-                });
+                .map(|parent| parent_hint(parent_title(metadata_store, &thread.metadata, parent)));
             if in_tree_group || parent_hint.is_some() {
                 tree_rows.insert(
                     thread.metadata.thread_id,
@@ -316,16 +357,17 @@ pub(crate) fn nest_group_rows(
 /// and returns its title and whether it is archived.
 fn parent_title(
     metadata_store: &ThreadMetadataStore,
-    agent_id: &AgentId,
+    child: &ThreadMetadata,
     parent_session_id: &acp::SessionId,
 ) -> Option<(SharedString, bool)> {
     let candidates = metadata_store
         .entries()
         .filter(|thread| thread.session_id.as_ref() == Some(parent_session_id))
+        .filter(|thread| thread.matches_remote_connection(child.remote_connection.as_ref()))
         .collect::<Vec<_>>();
     candidates
         .iter()
-        .find(|thread| &thread.agent_id == agent_id)
+        .find(|thread| thread.agent_id == child.agent_id)
         .or(match candidates.as_slice() {
             [only] => Some(only),
             _ => None,
@@ -497,6 +539,7 @@ mod tests {
     fn agent_node(agent: &str, session: &str, parent: Option<&str>, minute: u32) -> TreeNode {
         TreeNode {
             agent_id: Some(AgentId::new(agent)),
+            host: None,
             service_id: None,
             session_id: Some(acp::SessionId::new(session)),
             parent_session_id: parent.map(acp::SessionId::new),
@@ -566,6 +609,15 @@ mod tests {
         child.service_id = Some("service-a".into());
         let mut parent = agent_node("coordinator", "parent", None, 10);
         parent.service_id = Some("service-b".into());
+        assert_eq!(root_indices(&[child, parent]), [0, 1]);
+    }
+
+    #[test]
+    fn test_parent_from_another_host_does_not_attach() {
+        let mut child = node("child", Some("parent"), 20);
+        child.host = Some("remote-a".into());
+        let mut parent = node("parent", None, 10);
+        parent.host = Some("remote-b".into());
         assert_eq!(root_indices(&[child, parent]), [0, 1]);
     }
 
