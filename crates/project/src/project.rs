@@ -254,9 +254,6 @@ pub struct Project {
     agent_location: Option<AgentLocation>,
     downloading_files: Arc<Mutex<HashMap<(WorktreeId, String), DownloadingFile>>>,
     last_worktree_paths: WorktreePaths,
-    last_git_worktree_paths: WorktreePaths,
-    restored_worktree_paths: WorktreePaths,
-    known_git_folders: HashSet<PathBuf>,
 }
 
 struct DownloadingFile {
@@ -1491,9 +1488,6 @@ impl Project {
                 agent_location: None,
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
-                last_git_worktree_paths: WorktreePaths::default(),
-                restored_worktree_paths: WorktreePaths::default(),
-                known_git_folders: HashSet::default(),
             }
         })
     }
@@ -1736,9 +1730,6 @@ impl Project {
                 agent_location: None,
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
-                last_git_worktree_paths: WorktreePaths::default(),
-                restored_worktree_paths: WorktreePaths::default(),
-                known_git_folders: HashSet::default(),
             };
 
             // remote server -> local machine handlers
@@ -2032,9 +2023,6 @@ impl Project {
                 agent_location: None,
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
-                last_git_worktree_paths: WorktreePaths::default(),
-                restored_worktree_paths: WorktreePaths::default(),
-                known_git_folders: HashSet::default(),
             };
             project.set_role(role, cx);
             for worktree in worktrees {
@@ -2579,15 +2567,7 @@ impl Project {
     }
 
     fn emit_group_key_changed_if_needed(&mut self, cx: &mut Context<Self>) {
-        for worktree in self.worktree_store.read(cx).visible_worktrees(cx) {
-            let snapshot = worktree.read(cx).snapshot();
-            if snapshot.root_repo_common_dir().is_some() {
-                self.known_git_folders
-                    .insert(snapshot.abs_path().to_path_buf());
-            }
-        }
         let new_worktree_paths = self.worktree_paths(cx);
-        self.last_git_worktree_paths = self.git_worktree_paths(cx);
         if new_worktree_paths != self.last_worktree_paths {
             let old_worktree_paths =
                 std::mem::replace(&mut self.last_worktree_paths, new_worktree_paths);
@@ -4089,18 +4069,6 @@ impl Project {
                 self.emit_group_key_changed_if_needed(cx);
             }
             WorktreeStoreEvent::WorktreeRemoved(_, id) => {
-                let current = self.worktree_store.read(cx).paths(
-                    &WorktreePaths::default(),
-                    &[],
-                    &HashSet::default(),
-                    cx,
-                );
-                for folder in self.last_worktree_paths.folder_path_list().paths() {
-                    if !current.folder_path_list().paths().contains(folder) {
-                        self.restored_worktree_paths.remove_folder_path(folder);
-                        self.known_git_folders.remove(folder);
-                    }
-                }
                 cx.emit(Event::WorktreeRemoved(*id));
                 self.emit_group_key_changed_if_needed(cx);
             }
@@ -6893,35 +6861,11 @@ impl Project {
     }
 
     pub fn worktree_paths(&self, cx: &App) -> WorktreePaths {
-        self.worktree_store.read(cx).paths(
-            &self.last_worktree_paths,
-            &[&self.restored_worktree_paths],
-            &self.known_git_folders,
-            cx,
-        )
-    }
-
-    pub fn worktree_paths_with_fallback(
-        &self,
-        fallback: &WorktreePaths,
-        cx: &App,
-    ) -> WorktreePaths {
-        self.worktree_store.read(cx).paths(
-            &self.last_worktree_paths,
-            &[&self.restored_worktree_paths, fallback],
-            &self.known_git_folders,
-            cx,
-        )
-    }
-
-    pub fn set_restored_worktree_paths(&mut self, paths: WorktreePaths) {
-        self.restored_worktree_paths = paths;
+        self.worktree_store.read(cx).paths(cx)
     }
 
     pub fn git_worktree_paths(&self, cx: &App) -> WorktreePaths {
-        self.worktree_store
-            .read(cx)
-            .git_paths(&self.last_git_worktree_paths, cx)
+        self.worktree_store.read(cx).git_paths(cx)
     }
 
     pub fn project_group_key(&self, cx: &App) -> ProjectGroupKey {
