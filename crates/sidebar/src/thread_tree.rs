@@ -21,7 +21,7 @@ use ui::prelude::*;
 
 use crate::{
     DraftKind, ListEntry, SessionActivityStore, Sidebar, TerminalEntry, ThreadEntry,
-    ThreadEntryWorkspace, fuzzy_match_positions, session_project_key, workspace_path_list,
+    ThreadEntryWorkspace, fuzzy_match_positions, workspace_path_list,
 };
 use gpui::Entity;
 use std::{path::PathBuf, sync::Arc};
@@ -202,7 +202,6 @@ pub(crate) fn root_indices(nodes: &[TreeNode]) -> Vec<usize> {
 pub(crate) struct DisplayPlacement {
     pub destination: Option<usize>,
     pub parent: Option<usize>,
-    pub visible_parent: Option<usize>,
 }
 
 /// Resolve ownership on the full graph: filtered nodes remain links, but only
@@ -215,7 +214,6 @@ pub(crate) fn display_placements(
     let parents = resolved_parents(nodes);
     let mut placements = vec![DisplayPlacement::default(); nodes.len()];
     let mut nearest: Vec<Option<usize>> = vec![None; nodes.len()];
-    let mut nearest_visible: Vec<Option<usize>> = vec![None; nodes.len()];
     let mut done = vec![false; nodes.len()];
     for start in 0..nodes.len() {
         let mut chain = Vec::new();
@@ -229,7 +227,6 @@ pub(crate) fn display_placements(
         }
         while let Some(index) = chain.pop() {
             let ancestor = parents[index].and_then(|parent| nearest[parent]);
-            let visible_parent = parents[index].and_then(|parent| nearest_visible[parent]);
             if visible[index] {
                 let destination = ancestor
                     .and_then(|parent| placements[parent].destination)
@@ -238,9 +235,8 @@ pub(crate) fn display_placements(
                     destination,
                     parent: ancestor
                         .filter(|parent| placements[*parent].destination == destination),
-                    visible_parent,
                 };
-                nearest[index] = if destination.is_some() {
+                nearest[index] = if slots[index].is_some() {
                     Some(index)
                 } else {
                     ancestor
@@ -248,11 +244,6 @@ pub(crate) fn display_placements(
             } else {
                 nearest[index] = ancestor;
             }
-            nearest_visible[index] = if visible[index] {
-                Some(index)
-            } else {
-                visible_parent
-            };
             done[index] = true;
         }
     }
@@ -283,7 +274,6 @@ pub(crate) fn place_threads(
     path_detail_map: &HashMap<PathBuf, usize>,
     current_thread_ids: &mut HashSet<ThreadId>,
     current_session_ids: &mut HashSet<acp::SessionId>,
-    collapsed_display_only_groups: &HashSet<ProjectGroupKey>,
     make_thread_entry: &impl Fn(ThreadMetadata, ThreadEntryWorkspace) -> Arc<ThreadEntry>,
     cx: &App,
 ) -> DisplayRows {
@@ -433,45 +423,17 @@ pub(crate) fn place_threads(
     }
     let mut display_origin_labels = HashMap::new();
     let mut display_parents = HashMap::new();
-    let mut group_indices: HashMap<_, _> = group_rows
-        .iter()
-        .enumerate()
-        .map(|(index, group)| (group.key.clone(), index))
-        .collect();
     for (index, thread) in all_threads.into_iter().enumerate() {
         if !visibility[index] {
             continue;
         }
-        let destination = if let Some(destination) = placements[index].destination {
-            destination
-        } else {
-            let key = source_keys[index].clone();
-            let label = source_labels[index].clone();
-            *group_indices.entry(key.clone()).or_insert_with(|| {
-                let index = group_rows.len();
-                group_rows.push(GroupRows {
-                    label,
-                    session_project_key: session_project_key(&key),
-                    is_collapsed: collapsed_display_only_groups.contains(&key),
-                    key,
-                    is_active: false,
-                    threads: Vec::new(),
-                    terminals: Vec::new(),
-                });
-                index
-            })
+        let Some(destination) = placements[index].destination else {
+            continue;
         };
         if source_keys[index] != group_rows[destination].key {
             display_origin_labels.insert(thread.metadata.thread_id, source_labels[index].clone());
         }
-        let parent = placements[index].parent.or_else(|| {
-            placements[index].visible_parent.filter(|parent| {
-                placements[index].destination.is_none()
-                    && placements[*parent].destination.is_none()
-                    && source_keys[*parent] == source_keys[index]
-            })
-        });
-        if let Some(parent) = parent
+        if let Some(parent) = placements[index].parent
             && let Some(parent_session) = nodes[parent].session_id.clone()
         {
             display_parents.insert(thread.metadata.thread_id, parent_session);
@@ -955,7 +917,6 @@ mod tests {
             DisplayPlacement {
                 destination: Some(0),
                 parent: Some(0),
-                visible_parent: Some(0),
             }
         );
 
@@ -965,7 +926,6 @@ mod tests {
             DisplayPlacement {
                 destination: Some(1),
                 parent: None,
-                visible_parent: Some(0),
             }
         );
         assert_eq!(
@@ -973,12 +933,15 @@ mod tests {
             DisplayPlacement {
                 destination: Some(1),
                 parent: Some(1),
-                visible_parent: Some(1),
             }
         );
 
+        let placements = display_placements(&nodes, &[true, true, true], &[Some(0), None, Some(2)]);
+        assert_eq!(placements[1].parent, Some(0));
+        assert_eq!(placements[2].parent, Some(0));
+        assert_eq!(placements[2].destination, Some(0));
+
         let placements = display_placements(&nodes, &[true, false, true], &[None, None, None]);
-        assert_eq!(placements[2].visible_parent, Some(0));
         assert_eq!(placements[2].destination, None);
 
         let placements = display_placements(&nodes, &[false, true, false], &[None, None, Some(2)]);
@@ -987,7 +950,6 @@ mod tests {
             DisplayPlacement {
                 destination: None,
                 parent: None,
-                visible_parent: None,
             }
         );
     }

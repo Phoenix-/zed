@@ -1001,7 +1001,6 @@ pub struct Sidebar {
     draft_kinds: HashMap<ThreadId, DraftKind>,
     /// Threads whose child threads are hidden.
     collapsed_thread_trees: HashSet<ThreadId>,
-    collapsed_display_only_groups: HashSet<ProjectGroupKey>,
     collapsed_session_groups: HashSet<SessionGroupKey>,
     renaming_session_group: Option<SessionGroupKey>,
     view: SidebarView,
@@ -1177,7 +1176,6 @@ impl Sidebar {
             live_thread_statuses: HashMap::new(),
             draft_kinds: HashMap::new(),
             collapsed_thread_trees: HashSet::new(),
-            collapsed_display_only_groups: HashSet::new(),
             collapsed_session_groups: HashSet::new(),
             renaming_session_group: None,
             view: SidebarView::default(),
@@ -1207,32 +1205,17 @@ impl Sidebar {
                     .group_state_by_key(key)
                     .map(|state| !state.expanded)
             })
-            .unwrap_or_else(|| self.collapsed_display_only_groups.contains(key))
+            .unwrap_or(false)
     }
 
-    fn set_group_expanded(
-        &mut self,
-        key: &ProjectGroupKey,
-        expanded: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let is_persisted = self.multi_workspace.upgrade().is_some_and(|mw| {
+    fn set_group_expanded(&self, key: &ProjectGroupKey, expanded: bool, cx: &mut Context<Self>) {
+        if let Some(mw) = self.multi_workspace.upgrade() {
             mw.update(cx, |mw, cx| {
                 if let Some(state) = mw.group_state_by_key_mut(key) {
                     state.expanded = expanded;
-                    mw.serialize(cx);
-                    true
-                } else {
-                    false
                 }
-            })
-        });
-        if !is_persisted {
-            if expanded {
-                self.collapsed_display_only_groups.remove(key);
-            } else {
-                self.collapsed_display_only_groups.insert(key.clone());
-            }
+                mw.serialize(cx);
+            });
         }
     }
 
@@ -2593,7 +2576,6 @@ impl Sidebar {
             &path_detail_map,
             &mut current_thread_ids,
             &mut current_session_ids,
-            &self.collapsed_display_only_groups,
             &make_thread_entry,
             cx,
         );
@@ -2913,7 +2895,7 @@ impl Sidebar {
                 is_collapsed: multi_workspace
                     .group_state_by_key(key)
                     .map(|state| !state.expanded)
-                    .unwrap_or_else(|| self.collapsed_display_only_groups.contains(key)),
+                    .unwrap_or(false),
             },
             ListEntry::Thread(thread) => EntryShape::Thread(
                 thread.metadata.thread_id,
@@ -5557,20 +5539,6 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         if let Some(mw) = self.multi_workspace.upgrade() {
-            let keys = self
-                .contents
-                .project_header_indices
-                .iter()
-                .filter_map(|index| match self.contents.entries.get(*index) {
-                    Some(ListEntry::ProjectHeader { key, .. })
-                        if mw.read(cx).group_state_by_key(key).is_none() =>
-                    {
-                        Some(key.clone())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            self.collapsed_display_only_groups.extend(keys);
             mw.update(cx, |mw, _cx| {
                 mw.set_all_groups_expanded(false);
             });
@@ -5589,7 +5557,6 @@ impl Sidebar {
                 mw.set_all_groups_expanded(true);
             });
         }
-        self.collapsed_display_only_groups.clear();
         self.update_entries(cx);
     }
 
@@ -7045,6 +7012,16 @@ impl Sidebar {
                 ListEntry::Thread(thread) => {
                     if thread.draft == Some(DraftKind::Empty) {
                         return None;
+                    }
+                    if let ThreadEntryWorkspace::Closed {
+                        project_group_key: key,
+                        ..
+                    } = &thread.workspace
+                    {
+                        let multi_workspace = self.multi_workspace.upgrade()?;
+                        if multi_workspace.read(cx).group_state_by_key(key).is_none() {
+                            return None;
+                        }
                     }
                     if let ThreadEntryWorkspace::Closed {
                         project_group_key: key,

@@ -18622,7 +18622,9 @@ fn save_minute_thread(
 }
 
 #[gpui::test]
-async fn test_regroup_preserves_keyboard_selection_and_orphan_rows(cx: &mut TestAppContext) {
+async fn test_regroup_preserves_keyboard_selection_and_skips_unslotted_rows(
+    cx: &mut TestAppContext,
+) {
     let (fs, project_b) = init_multi_project_test(&["/project-b", "/project-c"], cx).await;
     cx.update(agent_ui::thread_parent_store::ThreadParentStore::init_global);
     let (multi_workspace, cx) =
@@ -18716,30 +18718,13 @@ async fn test_regroup_preserves_keyboard_selection_and_orphan_rows(cx: &mut Test
     cx.run_until_parked();
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     let orphan_id = thread_id_for_session("orphan", cx);
-    let orphan_key = ProjectGroupKey::new(None, orphan_paths);
     sidebar.read_with(cx, |sidebar, _| {
-        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry,
-            ListEntry::ProjectHeader { key, .. } if key == &orphan_key
+        assert!(!sidebar.contents.entries.iter().any(|entry| matches!(entry,
+            ListEntry::ProjectHeader { key, .. } if key.path_list() == &orphan_paths
         )));
-        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry,
+        assert!(!sidebar.contents.entries.iter().any(|entry| matches!(entry,
             ListEntry::Thread(thread) if thread.metadata.thread_id == orphan_id
         )));
-    });
-    sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.toggle_collapse(&orphan_key, window, cx)
-    });
-    sidebar.read_with(cx, |sidebar, _| {
-        assert!(!sidebar.contents.entries.iter().any(|entry|
-        matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == orphan_id)
-    ))
-    });
-    sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.toggle_collapse(&orphan_key, window, cx)
-    });
-    sidebar.read_with(cx, |sidebar, _| {
-        assert!(sidebar.contents.entries.iter().any(|entry|
-        matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == orphan_id)
-    ))
     });
 }
 
@@ -18942,11 +18927,8 @@ async fn test_cross_project_children_keep_their_workspace(cx: &mut TestAppContex
             ThreadEntryWorkspace::Closed { folder_paths, project_group_key }
                 if folder_paths == &unopened_paths && project_group_key.path_list() == &unopened_paths
         ));
-        assert!(sidebar.mru_entries_for_switcher(cx).iter().any(|entry| matches!(entry,
-            ThreadSwitcherEntry::Thread(thread)
-                if thread.metadata.thread_id == leaf_id
-                    && thread.project_name.as_deref() == Some("unopened-project")
-                    && matches!(&thread.workspace, ThreadEntryWorkspace::Closed { project_group_key, .. } if project_group_key.path_list() == &unopened_paths)
+        assert!(!sidebar.mru_entries_for_switcher(cx).iter().any(|entry| matches!(entry,
+            ThreadSwitcherEntry::Thread(thread) if thread.metadata.thread_id == leaf_id
         )));
         assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry,
             ListEntry::ProjectHeader { label, has_running_threads: true, .. } if label.as_ref() == "parent-project"
@@ -19064,23 +19046,11 @@ async fn test_cross_project_children_keep_their_workspace(cx: &mut TestAppContex
         assert_eq!((parent, child, grandchild, leaf), (group + 1, group + 2, group + 3, group + 4));
     });
 
-    let leaf_selection = sidebar.read_with(cx, |sidebar, cx| {
-        sidebar
-            .mru_entries_for_switcher(cx)
-            .into_iter()
-            .find_map(|entry| match entry {
-                ThreadSwitcherEntry::Thread(thread) if thread.metadata.thread_id == leaf_id => {
-                    Some(ThreadSwitcherSelection::Thread {
-                        metadata: thread.metadata,
-                        workspace: thread.workspace,
-                    })
-                }
-                _ => None,
-            })
-            .expect("leaf in switcher")
-    });
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.confirm_switcher_selection(&leaf_selection, window, cx);
+        sidebar.selection = sidebar.contents.entries.iter().position(|entry| {
+            matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == leaf_id)
+        });
+        sidebar.confirm(&Confirm, window, cx);
     });
     cx.run_until_parked();
     multi_workspace.read_with(cx, |multi_workspace, cx| {
