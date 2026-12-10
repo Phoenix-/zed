@@ -1001,6 +1001,7 @@ pub struct Sidebar {
     draft_kinds: HashMap<ThreadId, DraftKind>,
     /// Threads whose child threads are hidden.
     collapsed_thread_trees: HashSet<ThreadId>,
+    collapsed_display_only_groups: HashSet<ProjectGroupKey>,
     collapsed_session_groups: HashSet<SessionGroupKey>,
     renaming_session_group: Option<SessionGroupKey>,
     view: SidebarView,
@@ -1176,6 +1177,7 @@ impl Sidebar {
             live_thread_statuses: HashMap::new(),
             draft_kinds: HashMap::new(),
             collapsed_thread_trees: HashSet::new(),
+            collapsed_display_only_groups: HashSet::new(),
             collapsed_session_groups: HashSet::new(),
             renaming_session_group: None,
             view: SidebarView::default(),
@@ -1205,17 +1207,32 @@ impl Sidebar {
                     .group_state_by_key(key)
                     .map(|state| !state.expanded)
             })
-            .unwrap_or(false)
+            .unwrap_or_else(|| self.collapsed_display_only_groups.contains(key))
     }
 
-    fn set_group_expanded(&self, key: &ProjectGroupKey, expanded: bool, cx: &mut Context<Self>) {
-        if let Some(mw) = self.multi_workspace.upgrade() {
+    fn set_group_expanded(
+        &mut self,
+        key: &ProjectGroupKey,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let is_persisted = self.multi_workspace.upgrade().is_some_and(|mw| {
             mw.update(cx, |mw, cx| {
                 if let Some(state) = mw.group_state_by_key_mut(key) {
                     state.expanded = expanded;
+                    mw.serialize(cx);
+                    true
+                } else {
+                    false
                 }
-                mw.serialize(cx);
-            });
+            })
+        });
+        if !is_persisted {
+            if expanded {
+                self.collapsed_display_only_groups.remove(key);
+            } else {
+                self.collapsed_display_only_groups.insert(key.clone());
+            }
         }
     }
 
@@ -1932,6 +1949,7 @@ impl Sidebar {
         project: &ProjectGroupKey,
         project_key: &str,
         threads: &[Arc<ThreadEntry>],
+        display_roots: &HashMap<ThreadId, Arc<ThreadEntry>>,
         cx: &App,
     ) -> (
         Option<Vec<(SessionGroupKey, SharedString)>>,
@@ -1969,46 +1987,27 @@ impl Sidebar {
                 .then(left.0.service_id.cmp(&right.0.service_id))
                 .then(left.0.group_id.cmp(&right.0.group_id))
         });
-        let Some(parent_store) = ThreadParentStore::try_global(cx) else {
-            return (Some(groups), HashMap::default());
-        };
-        let parent_store = parent_store.read(cx);
-        let nodes = threads
-            .iter()
-            .map(|thread| {
-                let source = SessionSource::of_thread(&thread.metadata);
-                let parent_session_id = thread
-                    .metadata
-                    .session_id
-                    .as_ref()
-                    .and_then(|session_id| parent_store.parent_session_id(&source, session_id))
-                    .cloned();
-                thread_tree::TreeNode {
-                    agent_id: Some(thread.metadata.agent_id.clone()),
-                    host: thread
-                        .metadata
-                        .remote_connection
-                        .as_ref()
-                        .map(remote_connection_persistence_key),
-                    service_id: store
-                        .list_for_source(&source)
-                        .and_then(|list| list.service_id().map(str::to_owned)),
-                    session_id: thread.metadata.session_id.clone(),
-                    parent_session_id,
-                    sort_time: Self::thread_display_time(&thread.metadata),
-                    collapsed: false,
-                }
-            })
-            .collect::<Vec<_>>();
-        // A whole parent tree follows its root's custom group, even when a
-        // descendant has a different group or comes from another project.
-        let roots = thread_tree::root_indices(&nodes);
+        let parent_store = ThreadParentStore::try_global(cx);
+        // Membership follows the full tree even when search hides an ancestor.
         let mut memberships = HashMap::default();
-        for (index, root) in roots.into_iter().enumerate() {
-            if nodes[root].parent_session_id.is_some() {
+        for thread in threads {
+            let root_thread = display_roots
+                .get(&thread.metadata.thread_id)
+                .unwrap_or(thread);
+            let root_source = SessionSource::of_thread(&root_thread.metadata);
+            if root_thread
+                .metadata
+                .session_id
+                .as_ref()
+                .is_some_and(|session| {
+                    parent_store
+                        .as_ref()
+                        .and_then(|store| store.read(cx).parent_session_id(&root_source, session))
+                        .is_some()
+                })
+            {
                 continue;
             }
-            let root_thread = &threads[root];
             let source = SessionSource::of_thread(&root_thread.metadata);
             let membership = if let Some(session_id) = root_thread.metadata.session_id.as_ref() {
                 store.list_for_source(&source).and_then(|list| {
@@ -2041,7 +2040,7 @@ impl Sidebar {
                 group_id: group_id.to_owned(),
             };
             if groups.iter().any(|(known, _)| known == &key) {
-                memberships.insert(threads[index].metadata.thread_id, key);
+                memberships.insert(thread.metadata.thread_id, key);
             }
         }
         (Some(groups), memberships)
@@ -2272,15 +2271,6 @@ impl Sidebar {
             })
         };
 
-        struct GroupRows<'a> {
-            key: &'a ProjectGroupKey,
-            label: SharedString,
-            session_project_key: String,
-            is_collapsed: bool,
-            is_active: bool,
-            threads: Vec<Arc<ThreadEntry>>,
-            terminals: Vec<TerminalEntry>,
-        }
         let mut group_rows = Vec::new();
         for group in &groups {
             let group_key = &group.key;
@@ -2584,8 +2574,8 @@ impl Sidebar {
                 });
             }
 
-            group_rows.push(GroupRows {
-                key: group_key,
+            group_rows.push(thread_tree::GroupRows {
+                key: group_key.clone(),
                 label,
                 session_project_key,
                 is_collapsed,
@@ -2595,152 +2585,23 @@ impl Sidebar {
             });
         }
 
-        for group in &mut group_rows {
-            current_thread_ids.extend(group.threads.iter().map(|thread| thread.metadata.thread_id));
-            current_session_ids.extend(
-                group
-                    .threads
-                    .iter()
-                    .filter_map(|thread| thread.metadata.session_id.clone()),
-            );
-            if !query.is_empty() {
-                let workspace_matches = fuzzy_match_positions(&query, &group.label).is_some();
-                group.threads.retain_mut(|thread| {
-                    let thread = Arc::make_mut(thread);
-                    thread.highlight_positions =
-                        fuzzy_match_positions(&query, thread.metadata.display_title().as_ref())
-                            .unwrap_or_default();
-                    let mut worktree_matched = false;
-                    for worktree in &mut thread.worktrees {
-                        if let Some(positions) = worktree
-                            .worktree_name
-                            .as_ref()
-                            .and_then(|name| fuzzy_match_positions(&query, name))
-                        {
-                            worktree.highlight_positions = positions;
-                            worktree_matched = true;
-                        }
-                    }
-                    workspace_matches || !thread.highlight_positions.is_empty() || worktree_matched
-                });
-            }
-        }
-
-        let mut all_threads = group_rows
-            .iter()
-            .flat_map(|group| group.threads.iter().cloned())
-            .collect::<Vec<_>>();
-        let mut source_groups = group_rows
-            .iter()
-            .enumerate()
-            .flat_map(|(index, group)| std::iter::repeat_n(Some(index), group.threads.len()))
-            .collect::<Vec<_>>();
-        let mut source_labels = group_rows
-            .iter()
-            .flat_map(|group| std::iter::repeat_n(group.label.clone(), group.threads.len()))
-            .collect::<Vec<_>>();
-        if let Some(parent_store) = ThreadParentStore::try_global(cx) {
-            let metadata_store = ThreadMetadataStore::global(cx);
-            for metadata in metadata_store.read(cx).entries() {
-                if metadata.archived
-                    || metadata.is_draft()
-                    || seen_thread_ids.contains(&metadata.thread_id)
-                {
-                    continue;
-                }
-                let source = SessionSource::of_thread(metadata);
-                let Some(session_id) = metadata.session_id.as_ref() else {
-                    continue;
-                };
-                if parent_store
-                    .read(cx)
-                    .parent_session_id(&source, session_id)
-                    .is_none()
-                {
-                    continue;
-                }
-                let key = ProjectGroupKey::from_worktree_paths(
-                    &metadata.worktree_paths,
-                    metadata.remote_connection.clone(),
-                );
-                if key.path_list().is_empty() {
-                    continue;
-                }
-                let label = key.display_name(&path_detail_map);
-                let workspace = workspaces
-                    .iter()
-                    .find(|workspace| {
-                        workspace_path_list(workspace, cx) == *metadata.folder_paths()
-                            && metadata.matches_remote_connection(
-                                workspace
-                                    .read(cx)
-                                    .project()
-                                    .read(cx)
-                                    .remote_connection_options(cx),
-                            )
-                    })
-                    .map(|workspace| ThreadEntryWorkspace::Open(workspace.clone()))
-                    .unwrap_or_else(|| ThreadEntryWorkspace::Closed {
-                        folder_paths: metadata.folder_paths().clone(),
-                        project_group_key: key,
-                    });
-                let mut thread = make_thread_entry(metadata.clone(), workspace);
-                if let Some(status) = SessionActivityStore::try_global(cx)
-                    .and_then(|store| store.read(cx).status(&source, session_id))
-                {
-                    Arc::make_mut(&mut thread).status = status;
-                }
-                if !query.is_empty() {
-                    let row = Arc::make_mut(&mut thread);
-                    row.highlight_positions =
-                        fuzzy_match_positions(&query, row.metadata.display_title().as_ref())
-                            .unwrap_or_default();
-                    let mut worktree_matched = false;
-                    for worktree in &mut row.worktrees {
-                        if let Some(positions) = worktree
-                            .worktree_name
-                            .as_ref()
-                            .and_then(|name| fuzzy_match_positions(&query, name))
-                        {
-                            worktree.highlight_positions = positions;
-                            worktree_matched = true;
-                        }
-                    }
-                    if fuzzy_match_positions(&query, &label).is_none()
-                        && row.highlight_positions.is_empty()
-                        && !worktree_matched
-                    {
-                        continue;
-                    }
-                }
-                all_threads.push(thread);
-                source_groups.push(None);
-                source_labels.push(label);
-            }
-        }
-        let nodes = thread_tree::nodes_for_threads(&all_threads, cx);
-        let owners = thread_tree::root_indices(&nodes);
-        for group in &mut group_rows {
-            group.threads.clear();
-        }
-        let mut display_origin_labels = HashMap::new();
-        for (index, thread) in all_threads.into_iter().enumerate() {
-            let Some(destination) = source_groups[owners[index]] else {
-                continue;
-            };
-            if source_groups[index] != Some(destination) {
-                display_origin_labels
-                    .insert(thread.metadata.thread_id, source_labels[index].clone());
-            }
-            current_thread_ids.insert(thread.metadata.thread_id);
-            if let Some(session_id) = &thread.metadata.session_id {
-                current_session_ids.insert(session_id.clone());
-            }
-            group_rows[destination].threads.push(thread);
-        }
-
+        let placement = thread_tree::place_threads(
+            &mut group_rows,
+            &query,
+            &workspaces,
+            &seen_thread_ids,
+            &path_detail_map,
+            &mut current_thread_ids,
+            &mut current_session_ids,
+            &self.collapsed_display_only_groups,
+            &make_thread_entry,
+            cx,
+        );
+        let display_origin_labels = placement.labels;
+        let display_parents = placement.parents;
+        let display_roots = placement.roots;
         for group in group_rows {
-            let group_key = group.key;
+            let group_key = &group.key;
             let label = group.label;
             let session_project_key = group.session_project_key;
             let is_collapsed = group.is_collapsed;
@@ -2756,8 +2617,13 @@ impl Sidebar {
                 .count();
             let has_threads = !threads.is_empty() || !terminals.is_empty();
 
-            let (session_groups, memberships) =
-                Self::session_group_layout(group_key, &session_project_key, &threads, cx);
+            let (session_groups, memberships) = Self::session_group_layout(
+                group_key,
+                &session_project_key,
+                &threads,
+                &display_roots,
+                cx,
+            );
             let group_status_threads = threads.clone();
             if !query.is_empty() {
                 let workspace_highlight_positions =
@@ -2829,6 +2695,7 @@ impl Sidebar {
                     group_start,
                     &HashSet::new(),
                     &mut thread_tree,
+                    &display_parents,
                     cx,
                 );
                 self.partition_session_groups(
@@ -2879,6 +2746,7 @@ impl Sidebar {
                     group_start,
                     &self.collapsed_thread_trees,
                     &mut thread_tree,
+                    &display_parents,
                     cx,
                 );
                 self.partition_session_groups(
@@ -2961,6 +2829,10 @@ impl Sidebar {
         let had_notifications = self.has_notifications(cx);
         let previous_shapes: Vec<EntryShape> =
             self.entry_shapes(multi_workspace.read(cx)).collect();
+        let selected = self
+            .selection
+            .and_then(|index| self.contents.entries.get(index))
+            .cloned();
         let hovered_identity = self.hovered_thread_index.and_then(|index| {
             self.contents
                 .entries
@@ -2969,6 +2841,12 @@ impl Sidebar {
         });
 
         self.rebuild_contents(cx);
+        self.selection = selected.as_ref().and_then(|selected| {
+            self.contents
+                .entries
+                .iter()
+                .position(|entry| thread_tree::is_same_row(entry, selected))
+        });
         self.hovered_thread_index = hovered_identity.and_then(|identity| {
             self.contents
                 .entries
@@ -3035,7 +2913,7 @@ impl Sidebar {
                 is_collapsed: multi_workspace
                     .group_state_by_key(key)
                     .map(|state| !state.expanded)
-                    .unwrap_or(false),
+                    .unwrap_or_else(|| self.collapsed_display_only_groups.contains(key)),
             },
             ListEntry::Thread(thread) => EntryShape::Thread(
                 thread.metadata.thread_id,
@@ -5679,6 +5557,20 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         if let Some(mw) = self.multi_workspace.upgrade() {
+            let keys = self
+                .contents
+                .project_header_indices
+                .iter()
+                .filter_map(|index| match self.contents.entries.get(*index) {
+                    Some(ListEntry::ProjectHeader { key, .. })
+                        if mw.read(cx).group_state_by_key(key).is_none() =>
+                    {
+                        Some(key.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            self.collapsed_display_only_groups.extend(keys);
             mw.update(cx, |mw, _cx| {
                 mw.set_all_groups_expanded(false);
             });
@@ -5697,6 +5589,7 @@ impl Sidebar {
                 mw.set_all_groups_expanded(true);
             });
         }
+        self.collapsed_display_only_groups.clear();
         self.update_entries(cx);
     }
 
