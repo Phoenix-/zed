@@ -102,11 +102,35 @@ impl SessionGroups {
         self.connections.get(source)?.upgrade()
     }
 
+    pub fn live_list_for_source(&self, source: &SessionSource) -> Option<Rc<dyn AgentSessionList>> {
+        self.list_for_source(source).filter(|list| list.is_alive())
+    }
+
     pub fn list_for_service(&self, service_id: &str) -> Option<Rc<dyn AgentSessionList>> {
+        self.list_for_service_with(service_id, |_| true)
+    }
+
+    fn list_for_service_with(
+        &self,
+        service_id: &str,
+        predicate: impl Fn(&dyn AgentSessionList) -> bool,
+    ) -> Option<Rc<dyn AgentSessionList>> {
         self.connections
             .values()
             .filter_map(Weak::upgrade)
-            .find(|list| list.service_id() == Some(service_id))
+            .filter(|list| {
+                list.is_alive() && list.service_id() == Some(service_id) && predicate(list.as_ref())
+            })
+            .max_by_key(|list| list.supports_service_groups())
+    }
+
+    fn service_uses_global_groups(&self, service_id: &str) -> bool {
+        self.list_for_service(service_id)
+            .map(|list| list.supports_service_groups())
+            .unwrap_or_else(|| {
+                self.catalogs
+                    .contains_key(&CatalogKey::Service(service_id.to_owned()))
+            })
     }
 
     pub fn source_for_service(
@@ -118,10 +142,17 @@ impl SessionGroups {
             .iter()
             .filter_map(|(source, list)| {
                 let list = list.upgrade()?;
-                (source.is_on_host(host) && list.service_id() == Some(service_id))
-                    .then(|| source.clone())
+                (source.is_on_host(host)
+                    && list.is_alive()
+                    && list.service_id() == Some(service_id))
+                .then(|| (source.clone(), list.supports_service_groups()))
             })
-            .min_by(|left, right| left.agent_id.as_ref().cmp(right.agent_id.as_ref()))
+            .min_by(|(left, left_global), (right, right_global)| {
+                right_global
+                    .cmp(left_global)
+                    .then_with(|| left.agent_id.as_ref().cmp(right.agent_id.as_ref()))
+            })
+            .map(|(source, _)| source)
     }
 
     pub fn set_pending_draft(
@@ -149,9 +180,7 @@ impl SessionGroups {
         group: SessionGroup,
         cx: &mut Context<Self>,
     ) {
-        let service_wide = self
-            .list_for_service(service_id)
-            .is_some_and(|list| list.supports_service_groups());
+        let service_wide = self.service_uses_global_groups(service_id);
         let key = CatalogKey::new(service_id, project_key, service_wide);
         if self.pending.contains(&key) {
             self.dirty.insert(key.clone());
@@ -245,9 +274,7 @@ impl SessionGroups {
         group_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let service_wide = self
-            .list_for_service(service_id)
-            .is_some_and(|list| list.supports_service_groups());
+        let service_wide = self.service_uses_global_groups(service_id);
         let key = CatalogKey::new(service_id, project_key, service_wide);
         if self.pending.contains(&key) {
             self.dirty.insert(key.clone());
@@ -299,9 +326,7 @@ impl SessionGroups {
     }
 
     pub fn catalog(&self, service_id: &str, project_key: &str) -> Option<&[SessionGroup]> {
-        let service_wide = self
-            .list_for_service(service_id)
-            .is_some_and(|list| list.supports_service_groups());
+        let service_wide = self.service_uses_global_groups(service_id);
         self.catalogs
             .get(&CatalogKey::new(service_id, project_key, service_wide))
             .map(Vec::as_slice)
@@ -324,9 +349,8 @@ impl SessionGroups {
         direction: GroupMoveDirection,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<()>> {
-        let Some(list) = self
-            .list_for_service(service_id)
-            .filter(|list| list.supports_service_groups())
+        let Some(list) =
+            self.list_for_service_with(service_id, |list| list.supports_service_groups())
         else {
             return Task::ready(Err(anyhow::anyhow!("service groups are unavailable")));
         };
@@ -364,15 +388,19 @@ impl SessionGroups {
         host: Option<&RemoteConnectionOptions>,
     ) -> Vec<Rc<dyn AgentSessionList>> {
         let mut seen = HashSet::default();
-        self.connections
+        let mut lists = self
+            .connections
             .iter()
             .filter(|(source, _)| source.is_on_host(host))
             .filter_map(|(_, list)| list.upgrade())
-            .filter(|list| {
-                list.service_id()
-                    .is_some_and(|id| seen.insert(id.to_owned()))
-            })
-            .collect()
+            .filter(|list| list.is_alive())
+            .collect::<Vec<_>>();
+        lists.sort_by_key(|list| std::cmp::Reverse(list.supports_service_groups()));
+        lists.retain(|list| {
+            list.service_id()
+                .is_some_and(|id| seen.insert(id.to_owned()))
+        });
+        lists
     }
 
     pub fn ensure_project(
@@ -408,6 +436,16 @@ impl SessionGroups {
         let Some(service_id) = list.service_id().map(str::to_owned) else {
             return;
         };
+        let service_wide = list.supports_service_groups();
+        let list = if list.is_alive() {
+            list
+        } else if let Some(live) = self.list_for_service_with(&service_id, |candidate| {
+            candidate.supports_service_groups() == service_wide
+        }) {
+            live
+        } else {
+            return;
+        };
         let project_key = if list.supports_service_groups() {
             String::new()
         } else {
@@ -424,8 +462,15 @@ impl SessionGroups {
             this.update(cx, |this, cx| {
                 this.pending.remove(&key);
                 if this.dirty.remove(&key) {
-                    let latest = this.list_for_service(key.service_id()).unwrap_or(list);
-                    this.refresh(latest, project_key, cx);
+                    if let Some(latest) = this
+                        .list_for_service_with(key.service_id(), |candidate| {
+                            candidate.supports_service_groups() == service_wide
+                        })
+                    {
+                        this.refresh(latest, project_key, cx);
+                    } else if list.is_alive() {
+                        this.refresh(list, project_key, cx);
+                    }
                     return;
                 }
                 match result {
@@ -474,6 +519,7 @@ impl SessionGroups {
             .connections
             .values()
             .filter_map(Weak::upgrade)
+            .filter(|list| list.is_alive())
             .collect::<Vec<_>>();
         for list in lists {
             self.refresh(list, project_key.to_owned(), cx);
@@ -499,6 +545,138 @@ mod tests {
     struct ServiceList {
         service_id: &'static str,
         moves: std::cell::Cell<usize>,
+    }
+
+    struct DelayedList {
+        alive: std::cell::Cell<bool>,
+        moves: std::cell::Cell<usize>,
+        reads: std::cell::Cell<usize>,
+        completed: Rc<std::cell::Cell<bool>>,
+        response: std::cell::RefCell<Option<futures::channel::oneshot::Receiver<()>>>,
+    }
+
+    impl AgentSessionList for DelayedList {
+        fn is_alive(&self) -> bool {
+            self.alive.get()
+        }
+        fn list_sessions(
+            &self,
+            _: AgentSessionListRequest,
+            _: &mut App,
+        ) -> Task<Result<AgentSessionListResponse>> {
+            Task::ready(Ok(AgentSessionListResponse::new(Vec::new())))
+        }
+        fn supports_session_attributes(&self) -> bool {
+            true
+        }
+        fn supports_groups(&self) -> bool {
+            true
+        }
+        fn supports_service_groups(&self) -> bool {
+            true
+        }
+        fn service_id(&self) -> Option<&str> {
+            Some("shared")
+        }
+        fn list_groups(&self, _: &str, _: &mut App) -> Task<Result<Vec<SessionGroup>>> {
+            self.reads.set(self.reads.get() + 1);
+            Task::ready(Ok(vec![SessionGroup {
+                group_id: "group".into(),
+                name: if self.completed.get() {
+                    "after"
+                } else {
+                    "before"
+                }
+                .into(),
+            }]))
+        }
+        fn move_group(&self, _: &str, _: GroupMoveDirection, cx: &mut App) -> Task<Result<()>> {
+            self.moves.set(self.moves.get() + 1);
+            let Some(response) = self.response.borrow_mut().take() else {
+                return Task::ready(Err(anyhow::anyhow!("unexpected move")));
+            };
+            let completed = self.completed.clone();
+            cx.foreground_executor().spawn(async move {
+                response.await?;
+                completed.set(true);
+                Ok(())
+            })
+        }
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    #[gpui::test]
+    async fn test_move_uses_live_connection_and_waits_for_response(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| SessionGroups::default());
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let dead = Rc::new(DelayedList {
+            alive: std::cell::Cell::new(true),
+            moves: std::cell::Cell::new(0),
+            reads: std::cell::Cell::new(0),
+            completed: Rc::new(std::cell::Cell::new(false)),
+            response: std::cell::RefCell::new(None),
+        });
+        let live = Rc::new(DelayedList {
+            alive: std::cell::Cell::new(true),
+            moves: std::cell::Cell::new(0),
+            reads: std::cell::Cell::new(0),
+            completed: Rc::new(std::cell::Cell::new(false)),
+            response: std::cell::RefCell::new(Some(receiver)),
+        });
+        let dead_list: Rc<dyn AgentSessionList> = dead.clone();
+        let live_list: Rc<dyn AgentSessionList> = live.clone();
+        let dead_source = SessionSource::local(AgentId::new("dead"));
+        let live_source = SessionSource::local(AgentId::new("live"));
+        store.update(cx, |store, cx| {
+            store.register(dead_source.clone(), &dead_list, cx);
+            dead.alive.set(false);
+            store.register(live_source.clone(), &live_list, cx);
+        });
+        cx.run_until_parked();
+        let dead_reads = dead.reads.get();
+        let live_reads = live.reads.get();
+        store.update(cx, |store, cx| {
+            assert!(store.live_list_for_source(&dead_source).is_none());
+            assert_eq!(
+                store.source_for_service("shared", None),
+                Some(live_source.clone())
+            );
+            assert!(Rc::ptr_eq(
+                &store.list_for_service("shared").expect("live list"),
+                &live_list
+            ));
+            assert!(Rc::ptr_eq(&store.lists_for_host(None)[0], &live_list));
+            store.refresh(dead_list.clone(), String::new(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(dead.reads.get(), dead_reads);
+        assert!(live.reads.get() > live_reads);
+        let reads_before_move = live.reads.get();
+        let first = store.update(cx, |store, cx| {
+            store.move_group("shared", "group", GroupMoveDirection::Up, cx)
+        });
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |store, _| store.is_moving("shared")));
+        let duplicate = store.update(cx, |store, cx| {
+            store.move_group("shared", "group", GroupMoveDirection::Down, cx)
+        });
+        assert!(duplicate.await.is_err());
+        assert_eq!((dead.moves.get(), live.moves.get()), (0, 1));
+        sender.send(()).expect("move is waiting");
+        first.await.expect("move succeeded");
+        cx.run_until_parked();
+        assert!(!store.read_with(cx, |store, _| store.is_moving("shared")));
+        assert!(live.reads.get() > reads_before_move);
+        assert_eq!(
+            store.read_with(cx, |store, _| store
+                .service_catalog("shared")
+                .expect("catalog")[0]
+                .name
+                .clone()),
+            "after"
+        );
     }
 
     impl AgentSessionList for ServiceList {

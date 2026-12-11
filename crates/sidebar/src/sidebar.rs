@@ -1752,12 +1752,19 @@ impl Sidebar {
         let selected_source = workspace.read(cx).panel::<AgentPanel>(cx).map(|panel| {
             SessionSource::new(panel.read(cx).selected_agent(cx).id(), project.host())
         });
+        let service_wide = store
+            .read(cx)
+            .list_for_service(&key.service_id)
+            .is_some_and(|list| list.supports_service_groups());
         let source = selected_source
             .filter(|source| {
                 store
                     .read(cx)
-                    .list_for_source(source)
-                    .is_some_and(|list| list.service_id() == Some(key.service_id.as_str()))
+                    .live_list_for_source(source)
+                    .is_some_and(|list| {
+                        list.service_id() == Some(key.service_id.as_str())
+                            && list.supports_service_groups() == service_wide
+                    })
             })
             .or_else(|| {
                 store
@@ -1770,7 +1777,7 @@ impl Sidebar {
         };
         let service_wide = store
             .read(cx)
-            .list_for_source(&source)
+            .live_list_for_source(&source)
             .is_some_and(|list| list.supports_service_groups());
         let membership = if service_wide {
             serde_json::json!({"groupId": key.group_id})
