@@ -418,11 +418,16 @@ impl AcpV2Connection {
         let supports_terminal_auth = agent_server_store.upgrade().is_some_and(|store| {
             store.update(cx, |store, _| store.get_external_agent(&id).is_some())
         });
-        let mut capabilities = acp::ClientCapabilities::new().elicitation(
-            acp::ElicitationCapabilities::new()
-                .form(acp::ElicitationFormCapabilities::new())
-                .url(acp::ElicitationUrlCapabilities::new()),
-        );
+        let mut capabilities = acp::ClientCapabilities::new()
+            .meta(acp::Meta::from_iter([(
+                "gorynych/serviceGroups".into(),
+                true.into(),
+            )]))
+            .elicitation(
+                acp::ElicitationCapabilities::new()
+                    .form(acp::ElicitationFormCapabilities::new())
+                    .url(acp::ElicitationUrlCapabilities::new()),
+            );
         if supports_terminal_auth {
             capabilities = capabilities.auth(
                 acp::ClientAuthCapabilities::new().terminal(acp::TerminalAuthCapabilities::new()),
@@ -2186,8 +2191,7 @@ impl ReceiptSessionSubmissions for V2SessionSubmissions {
 mod tests {
     use super::*;
     use crate::acp::v1::session_list_changes::{
-        ArchiveSessionRequest, GroupsChangedNotification, SessionChange,
-        SessionsChangedNotification,
+        ArchiveSessionRequest, SessionChange, SessionsChangedNotification,
     };
     use acp_thread::{ElicitationStatus, SessionListUpdate};
     use agent_client_protocol::{
@@ -4303,6 +4307,7 @@ done
             ("gorynych/sessionState".into(), json!(1)),
             ("gorynych/sessionAttributes".into(), json!(true)),
             ("gorynych/groups".into(), json!(true)),
+            ("gorynych/serviceGroups".into(), json!(true)),
         ]));
         let initialize = acp::InitializeResponse::new(
             ProtocolVersion::V2,
@@ -4323,6 +4328,7 @@ done
         assert!(list.supports_session_state());
         assert!(list.supports_session_attributes());
         assert!(list.supports_groups());
+        assert!(list.supports_service_groups());
         assert_eq!(list.service_id(), Some("local-service"));
         let watcher = cx
             .update(|cx| list.watch(cx))
@@ -4421,13 +4427,13 @@ done
 
         harness
             .agent
-            .send_notification(GroupsChangedNotification {
-                project_key: "project".into(),
-            })
+            .send_notification(
+                UntypedMessage::new("_gorynych/groups_changed", json!({})).expect("group change"),
+            )
             .expect("publish group change");
         assert!(
             matches!(bounded(watcher.recv(), cx).await.expect("group refresh"),
-            SessionListUpdate::GroupsChanged { project_key } if project_key == "project")
+            SessionListUpdate::GroupsChanged { project_key } if project_key.is_empty())
         );
 
         for archived in [true, false] {
@@ -7883,6 +7889,14 @@ done
                                     _| {
                             assert_eq!(request.protocol_version, ProtocolVersion::V2);
                             assert!(request.capabilities.auth.is_none());
+                            assert_eq!(
+                                request
+                                    .capabilities
+                                    .meta
+                                    .as_ref()
+                                    .and_then(|meta| meta.get("gorynych/serviceGroups")),
+                                Some(&json!(true))
+                            );
                             let elicitation = request
                                 .capabilities
                                 .elicitation

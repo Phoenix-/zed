@@ -356,6 +356,7 @@ pub struct AcpSessionList {
     supports_session_state: bool,
     supports_session_attributes: bool,
     supports_groups: bool,
+    supports_service_groups: bool,
     service_id: Option<String>,
     updates_tx: async_channel::Sender<acp_thread::SessionListUpdate>,
     updates_rx: async_channel::Receiver<acp_thread::SessionListUpdate>,
@@ -405,6 +406,7 @@ impl AcpSessionList {
             supports_session_state: false,
             supports_session_attributes: false,
             supports_groups: false,
+            supports_service_groups: false,
             service_id: None,
             updates_tx: tx,
             updates_rx: rx,
@@ -470,6 +472,17 @@ impl AgentSessionList for AcpSessionList {
     }
     fn supports_groups(&self) -> bool {
         self.supports_groups
+    }
+    fn supports_service_groups(&self) -> bool {
+        self.supports_service_groups
+    }
+    fn move_group(
+        &self,
+        group_id: &str,
+        direction: acp_thread::GroupMoveDirection,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        self.send_move_group(group_id, direction, cx)
     }
 
     fn get_session_attributes(
@@ -817,6 +830,7 @@ fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities 
     let mut meta = acp::Meta::from_iter([
         ("terminal_output".into(), true.into()),
         ("terminal-auth".into(), true.into()),
+        ("gorynych/serviceGroups".into(), true.into()),
     ]);
 
     if agent_id.as_ref() == CURSOR_ID {
@@ -6272,6 +6286,13 @@ mod tests {
     #[test]
     fn client_capabilities_include_elicitation() {
         let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"));
+        assert_eq!(
+            capabilities
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("gorynych/serviceGroups")),
+            Some(&serde_json::json!(true))
+        );
         let elicitation = capabilities
             .elicitation
             .expect("elicitation should always be advertised");

@@ -1523,7 +1523,8 @@ impl ConversationView {
                 cx.update(|_, cx| {
                     if let Some((service_id, attributes)) = pending_attributes.clone() {
                         let matches_service = connection.session_list(cx).is_some_and(|list| {
-                            list.supports_session_attributes()
+                            list.is_alive()
+                                && list.supports_session_attributes()
                                 && list.service_id() == Some(service_id.as_str())
                         });
                         if !matches_service {

@@ -217,6 +217,7 @@ fn assert_remote_project_integration_sidebar_state(
     let mut saw_remote_thread = false;
     for entry in &sidebar.contents.entries {
         match entry {
+            ListEntry::ProjectsSection => {}
             ListEntry::ProjectHeader { label, .. } => {
                 assert_eq!(
                     label.as_ref(),
@@ -1089,6 +1090,12 @@ fn setup_sidebar_closed(
     let multi_workspace = multi_workspace.clone();
     let sidebar =
         cx.update(|window, cx| cx.new(|cx| Sidebar::new(multi_workspace.clone(), window, cx)));
+    sidebar.update(cx, |sidebar, cx| {
+        assert!(matches!(sidebar.view, SidebarView::Groups));
+        sidebar.view = SidebarView::ThreadList;
+        sidebar.list_view_groups = false;
+        sidebar.update_entries(cx);
+    });
     multi_workspace.update(cx, |mw, cx| {
         mw.register_sidebar(sidebar.clone(), cx);
     });
@@ -1467,6 +1474,7 @@ fn visible_entries_as_strings(
                     ""
                 };
                 match entry {
+                    ListEntry::ProjectsSection => "[Projects]".to_string(),
                     ListEntry::ProjectHeader { label, key, .. } => {
                         let icon = if sidebar.is_group_collapsed(key, cx) {
                             ">"
@@ -2051,6 +2059,28 @@ async fn test_only_a_user_chosen_width_is_persisted(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_groups_view_serialization(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.restore_serialized_state("{}", window, cx);
+        assert!(matches!(sidebar.view, SidebarView::Groups));
+        let groups = sidebar.serialized_state(cx).expect("groups state");
+        sidebar.view = SidebarView::ThreadList;
+        sidebar.list_view_groups = false;
+        let native = sidebar.serialized_state(cx).expect("native state");
+        sidebar.restore_serialized_state(&groups, window, cx);
+        assert!(matches!(sidebar.view, SidebarView::Groups));
+        sidebar.restore_serialized_state(&native, window, cx);
+        assert!(matches!(sidebar.view, SidebarView::ThreadList));
+        sidebar.restore_serialized_state(r#"{"active_view":"ThreadList"}"#, window, cx);
+        assert!(matches!(sidebar.view, SidebarView::ThreadList));
+    });
+}
+
+#[gpui::test]
 async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppContext) {
     // A regression test to ensure that restoring a serialized archive view does not panic.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
@@ -2065,6 +2095,7 @@ async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppCon
         width: Some(400.0),
         width_set_by_user: true,
         active_view: SerializedSidebarView::History,
+        groups_view: None,
     })
     .expect("serialization should succeed");
 
@@ -2382,6 +2413,29 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             Some(acp::SessionId::new(Arc::from("a-oldest"))),
             "an empty project should fall back to another project"
         );
+    });
+    let group = |id: &str| ListEntry::SessionGroupHeader {
+        key: SessionGroupKey {
+            service_id: "service".into(),
+            group_id: id.into(),
+        },
+        name: id.to_string().into(),
+        service_label: None,
+        has_running: false,
+        has_waiting: false,
+        has_notifications: false,
+    };
+    sidebar.update_in(cx, |sidebar, _window, _cx| {
+        sidebar.contents.entries = vec![group("one"), thread("a"), thread("b"), group("two"), thread("c"), ListEntry::ProjectsSection, header("/project"), thread("d")];
+        let session = |index| match sidebar.neighboring_activatable_entry(index) {
+            Some(ActivatableEntry::Thread { metadata, .. }) => metadata.session_id,
+            _ => None,
+        };
+        assert_eq!(session(2), Some(acp::SessionId::new("a")));
+        assert_eq!(session(4), Some(acp::SessionId::new("d")));
+        sidebar.contents.entries = vec![group("one"), thread("a"), thread("b"), ListEntry::ProjectsSection, thread("c")];
+        let neighbor = sidebar.neighboring_activatable_entry(2);
+        assert!(matches!(neighbor, Some(ActivatableEntry::Thread { metadata, .. }) if metadata.session_id == Some(acp::SessionId::new("a"))));
     });
 }
 
@@ -7231,6 +7285,7 @@ async fn test_rename_thread_from_sidebar_updates_title_override(cx: &mut TestApp
                     thread.metadata.display_title(),
                 )),
                 ListEntry::ProjectHeader { .. }
+                | ListEntry::ProjectsSection
                 | ListEntry::SessionGroupHeader { .. }
                 | ListEntry::Terminal(_) => None,
             })
@@ -7319,6 +7374,7 @@ async fn test_rename_thread_from_sidebar_updates_title_override(cx: &mut TestApp
             .find_map(|entry| match entry {
                 ListEntry::Thread(thread) => Some(thread),
                 ListEntry::ProjectHeader { .. }
+                | ListEntry::ProjectsSection
                 | ListEntry::SessionGroupHeader { .. }
                 | ListEntry::Terminal(_) => None,
             })
@@ -7360,6 +7416,7 @@ async fn test_rename_selected_thread_action_renames_selected_thread(cx: &mut Tes
             .find_map(|(ix, entry)| match entry {
                 ListEntry::Thread(thread) => Some((ix, thread.metadata.thread_id)),
                 ListEntry::ProjectHeader { .. }
+                | ListEntry::ProjectsSection
                 | ListEntry::SessionGroupHeader { .. }
                 | ListEntry::Terminal(_) => None,
             })
@@ -9429,6 +9486,7 @@ async fn test_clicking_worktree_thread_does_not_briefly_render_as_separate_proje
         let mut saw_expected_thread = false;
         for entry in &sidebar.contents.entries {
             match entry {
+                ListEntry::ProjectsSection => {}
                 ListEntry::SessionGroupHeader { .. } => panic!("unexpected session group"),
                 ListEntry::ProjectHeader { label, .. } => {
                     assert_eq!(
@@ -18218,7 +18276,7 @@ async fn test_regroup_preserves_keyboard_selection_and_skips_unslotted_rows(
 }
 
 #[gpui::test]
-async fn test_search_skips_hidden_intermediate_parent_and_keeps_group(cx: &mut TestAppContext) {
+async fn test_search_skips_hidden_intermediate_parent_in_native_view(cx: &mut TestAppContext) {
     let (fs, project_a) =
         init_multi_project_test(&["/project-a", "/project-b", "/project-c"], cx).await;
     cx.update(|cx| {
@@ -18240,31 +18298,19 @@ async fn test_search_skips_hidden_intermediate_parent_and_keeps_group(cx: &mut T
     set_thread_parent("c", "b", cx);
     set_thread_parent("d", "b", cx);
 
-    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(SessionGroupTestList::default());
+    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(ServiceGroupTestList::default());
     let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
-    let key = project_a.read_with(cx, |project, cx| {
-        session_project_key(&project.project_group_key(cx))
-    });
     cx.update(|_, cx| {
         SessionGroups::try_global(cx)
             .expect("groups")
             .update(cx, |store, cx| {
                 store.register(source.clone(), &list, cx);
-                store.apply_group(
-                    "test-service",
-                    &key,
-                    acp_thread::SessionGroup {
-                        group_id: "root-group".into(),
-                        name: "Root Group".into(),
-                    },
-                    cx,
-                );
                 store.set_attributes(
                     &source,
                     acp::SessionId::new("a"),
                     serde_json::Map::from_iter([(
                         "gorynych/group".into(),
-                        serde_json::json!({"projectKey":key,"groupId":"root-group"}),
+                        serde_json::json!({"groupId":"z"}),
                     )]),
                     cx,
                 );
@@ -18276,11 +18322,9 @@ async fn test_search_skips_hidden_intermediate_parent_and_keeps_group(cx: &mut T
     sidebar.read_with(cx, |sidebar, _| {
         assert_eq!(sidebar.contents.thread_tree.get(&a).expect("a").depth, 0);
         assert_eq!(sidebar.contents.thread_tree.get(&c).expect("c").depth, 1);
-        let group = sidebar.contents.entries.iter().position(|entry| matches!(entry,
-            ListEntry::SessionGroupHeader { key, .. } if key.group_id == "root-group"
-        )).expect("root group");
-        assert!(matches!(&sidebar.contents.entries[group + 1], ListEntry::Thread(thread) if thread.metadata.thread_id == a));
-        assert!(matches!(&sidebar.contents.entries[group + 2], ListEntry::Thread(thread) if thread.metadata.thread_id == c));
+        assert!(!sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::SessionGroupHeader { .. })));
+        let parent = sidebar.contents.entries.iter().position(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == a)).expect("parent");
+        assert!(matches!(&sidebar.contents.entries[parent + 1], ListEntry::Thread(thread) if thread.metadata.thread_id == c));
     });
     type_in_search(&sidebar, "Needle C", cx);
     sidebar.read_with(cx, |sidebar, _| {
@@ -18289,10 +18333,16 @@ async fn test_search_skips_hidden_intermediate_parent_and_keeps_group(cx: &mut T
     type_in_search(&sidebar, "OnlyD", cx);
     let d = thread_id_for_session("d", cx);
     sidebar.read_with(cx, |sidebar, _| {
-        let group = sidebar.contents.entries.iter().position(|entry| matches!(entry,
-            ListEntry::SessionGroupHeader { key, .. } if key.group_id == "root-group"
-        )).expect("root group with filtered root");
-        assert!(matches!(&sidebar.contents.entries[group + 1], ListEntry::Thread(thread) if thread.metadata.thread_id == d));
+        assert!(sidebar.contents.entries.iter().any(
+            |entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == d)
+        ));
+        assert!(
+            !sidebar
+                .contents
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, ListEntry::SessionGroupHeader { .. }))
+        );
     });
 }
 
@@ -18473,42 +18523,20 @@ async fn test_cross_project_children_keep_their_workspace(cx: &mut TestAppContex
     cx.run_until_parked();
 
     cx.update(|_, cx| agent_ui::session_groups::init(cx));
-    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(SessionGroupTestList::default());
+    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(ServiceGroupTestList::default());
     let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
-    let parent_key = parent_project.read_with(cx, |project, cx| {
-        session_project_key(&project.project_group_key(cx))
-    });
-    let child_key = child_project.read_with(cx, |project, cx| {
-        session_project_key(&project.project_group_key(cx))
-    });
     cx.update(|_, cx| {
         SessionGroups::try_global(cx)
             .expect("groups")
             .update(cx, |store, cx| {
                 store.register(source.clone(), &list, cx);
-                for (project_key, group_id) in
-                    [(&parent_key, "parent-group"), (&child_key, "child-group")]
-                {
-                    store.apply_group(
-                        "test-service",
-                        project_key,
-                        acp_thread::SessionGroup {
-                            group_id: group_id.into(),
-                            name: group_id.into(),
-                        },
-                        cx,
-                    );
-                }
-                for (session, project_key, group_id) in [
-                    ("parent", &parent_key, "parent-group"),
-                    ("child", &child_key, "child-group"),
-                ] {
+                for (session, group_id) in [("parent", "z"), ("child", "a")] {
                     store.set_attributes(
                         &source,
                         acp::SessionId::new(session),
                         serde_json::Map::from_iter([(
                             "gorynych/group".into(),
-                            serde_json::json!({"projectKey":project_key,"groupId":group_id}),
+                            serde_json::json!({"groupId":group_id}),
                         )]),
                         cx,
                     );
@@ -18517,9 +18545,13 @@ async fn test_cross_project_children_keep_their_workspace(cx: &mut TestAppContex
     });
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     sidebar.read_with(cx, |sidebar, _| {
-        let group = sidebar.contents.entries.iter().position(|entry| {
-            matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key.group_id == "parent-group")
-        }).expect("parent group");
+        assert!(
+            !sidebar
+                .contents
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, ListEntry::SessionGroupHeader { .. }))
+        );
         let parent = sidebar.contents.entries.iter().position(|entry| {
             matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == parent_id)
         }).expect("parent");
@@ -18532,7 +18564,10 @@ async fn test_cross_project_children_keep_their_workspace(cx: &mut TestAppContex
         let leaf = sidebar.contents.entries.iter().position(|entry| {
             matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == leaf_id)
         }).expect("leaf");
-        assert_eq!((parent, child, grandchild, leaf), (group + 1, group + 2, group + 3, group + 4));
+        assert_eq!(
+            (child, grandchild, leaf),
+            (parent + 1, parent + 2, parent + 3)
+        );
     });
 
     sidebar.update_in(cx, |sidebar, window, cx| {
@@ -19552,12 +19587,32 @@ async fn test_collapsed_project_counts_imported_session_activity(cx: &mut TestAp
     );
 }
 
-#[derive(Default)]
-struct SessionGroupTestList {
+struct ServiceGroupTestList {
+    service_id: &'static str,
     groups: std::cell::RefCell<Vec<acp_thread::SessionGroup>>,
+    calls: std::cell::RefCell<Vec<String>>,
 }
 
-impl acp_thread::AgentSessionList for SessionGroupTestList {
+impl Default for ServiceGroupTestList {
+    fn default() -> Self {
+        Self {
+            service_id: "test-service",
+            groups: std::cell::RefCell::new(vec![
+                acp_thread::SessionGroup {
+                    group_id: "z".into(),
+                    name: "First".into(),
+                },
+                acp_thread::SessionGroup {
+                    group_id: "a".into(),
+                    name: "Empty".into(),
+                },
+            ]),
+            calls: Default::default(),
+        }
+    }
+}
+
+impl acp_thread::AgentSessionList for ServiceGroupTestList {
     fn list_sessions(
         &self,
         _: acp_thread::AgentSessionListRequest,
@@ -19571,8 +19626,11 @@ impl acp_thread::AgentSessionList for SessionGroupTestList {
     fn supports_groups(&self) -> bool {
         true
     }
+    fn supports_service_groups(&self) -> bool {
+        true
+    }
     fn service_id(&self) -> Option<&str> {
-        Some("test-service")
+        Some(self.service_id)
     }
     fn list_groups(
         &self,
@@ -19581,14 +19639,47 @@ impl acp_thread::AgentSessionList for SessionGroupTestList {
     ) -> Task<anyhow::Result<Vec<acp_thread::SessionGroup>>> {
         Task::ready(Ok(self.groups.borrow().clone()))
     }
+    fn move_group(
+        &self,
+        group_id: &str,
+        _: GroupMoveDirection,
+        _: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        self.calls.borrow_mut().push(format!("move:{group_id}"));
+        Task::ready(Ok(()))
+    }
     fn set_group(
         &self,
-        _: &str,
+        project_key: &str,
         group: acp_thread::SessionGroup,
         _: &mut App,
     ) -> Task<anyhow::Result<acp_thread::SessionGroup>> {
-        self.groups.borrow_mut().push(group.clone());
+        self.calls
+            .borrow_mut()
+            .push(format!("rename:{project_key}:{}", group.group_id));
+        if let Some(existing) = self
+            .groups
+            .borrow_mut()
+            .iter_mut()
+            .find(|existing| existing.group_id == group.group_id)
+        {
+            *existing = group.clone();
+        }
         Task::ready(Ok(group))
+    }
+    fn delete_group(
+        &self,
+        project_key: &str,
+        group_id: &str,
+        _: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        self.calls
+            .borrow_mut()
+            .push(format!("delete:{project_key}:{group_id}"));
+        self.groups
+            .borrow_mut()
+            .retain(|group| group.group_id != group_id);
+        Task::ready(Ok(()))
     }
     fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
         self
@@ -19596,93 +19687,266 @@ impl acp_thread::AgentSessionList for SessionGroupTestList {
 }
 
 #[gpui::test]
-async fn test_create_empty_group_and_layout_loading_draft(cx: &mut TestAppContext) {
-    let project = init_test_project("/my-project", cx).await;
+async fn test_groups_view_places_trees_before_projects(cx: &mut TestAppContext) {
+    let (fs, project_a) = init_multi_project_test(&["/project-a", "/project-b"], cx).await;
     cx.update(|cx| {
         agent_ui::thread_parent_store::ThreadParentStore::init_global(cx);
         agent_ui::session_groups::init(cx);
     });
-    let list = Rc::new(SessionGroupTestList::default());
-    let dyn_list: Rc<dyn acp_thread::AgentSessionList> = list.clone();
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace_b = add_test_project("/project-b", &fs, &multi_workspace, cx).await;
+    let project_b = workspace_b.read_with(cx, |workspace, _| workspace.project().clone());
+    save_minute_thread("root", "Root", 1, &project_a, cx);
+    save_minute_thread("child", "Child", 2, &project_b, cx);
+    save_minute_thread("plain", "Plain", 3, &project_b, cx);
+    set_thread_parent("child", "root", cx);
     let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
-    cx.update(|cx| {
+    let concrete_list = Rc::new(ServiceGroupTestList::default());
+    let list: Rc<dyn acp_thread::AgentSessionList> = concrete_list.clone();
+    cx.update(|_, cx| {
         SessionGroups::try_global(cx)
             .expect("groups")
-            .update(cx, |store, cx| store.register(source, &dyn_list, cx));
+            .update(cx, |store, cx| {
+                store.register(source.clone(), &list, cx);
+                store.set_attributes(
+                    &source,
+                    acp::SessionId::new("root"),
+                    serde_json::Map::from_iter([(
+                        "gorynych/group".into(),
+                        serde_json::json!({"groupId":"z"}),
+                    )]),
+                    cx,
+                );
+            });
     });
-    let (multi_workspace, cx) =
-        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-    let sidebar = setup_sidebar(&multi_workspace, cx);
-    let project_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    cx.run_until_parked();
+    let key = project_a.read_with(cx, |project, cx| project.project_group_key(cx));
+    let workspace_a = sidebar.read_with(cx, |sidebar, cx| {
+        sidebar.workspace_for_group(&key, cx).expect("workspace a")
+    });
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.activate(workspace_a.clone(), None, window, cx)
+    });
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_session_group(project_key.clone(), window, cx)
+        sidebar.view = SidebarView::Groups;
+        sidebar.toggle_collapse(&key, window, cx);
+        sidebar.update_entries(cx);
+    });
+    let root = thread_id_for_session("root", cx);
+    let child = thread_id_for_session("child", cx);
+    let plain = thread_id_for_session("plain", cx);
+    sidebar.update(cx, |sidebar, _| sidebar.record_thread_access(&child));
+    let first_group = SessionGroupKey {
+        service_id: "test-service".into(),
+        group_id: "z".into(),
+    };
+    let empty_group = SessionGroupKey {
+        service_id: "test-service".into(),
+        group_id: "a".into(),
+    };
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.fold_all(&editor::actions::FoldAll, window, cx);
+        assert!(sidebar.collapsed_session_groups.contains(&first_group));
+        assert!(sidebar.collapsed_session_groups.contains(&empty_group));
+        assert!(!sidebar.contents.entries.iter().any(
+            |entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == root)
+        ));
+        sidebar.unfold_all(&editor::actions::UnfoldAll, window, cx);
+        assert!(sidebar.collapsed_session_groups.is_empty());
+        assert!(sidebar.contents.entries.iter().any(
+            |entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == root)
+        ));
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.collapsed_session_groups.insert(first_group.clone());
+        sidebar.collapsed_thread_trees.insert(root);
+        sidebar.update_entries(cx);
+    });
+    type_in_search(&sidebar, "Child", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        let entries = &sidebar.contents.entries;
+        assert!(entries.iter().any(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, service_label: None, .. } if key == &first_group)));
+        assert!(!entries.iter().any(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key == &empty_group)));
+        let root_index = entries.iter().position(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == root)).expect("root ancestor");
+        assert!(matches!(entries.get(root_index + 1), Some(ListEntry::Thread(thread)) if thread.metadata.thread_id == child));
+        assert_eq!(sidebar.contents.thread_tree.get(&child).expect("child").depth, 1);
+    });
+    type_in_search(&sidebar, "Plain", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(
+            !sidebar
+                .contents
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, ListEntry::SessionGroupHeader { .. }))
+        );
+        assert!(sidebar.contents.entries.iter().any(
+            |entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == plain)
+        ));
+    });
+    type_in_search(&sidebar, "no-such-session", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.entries.is_empty())
+    });
+    type_in_search(&sidebar, "", cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.collapsed_session_groups.remove(&first_group);
+        sidebar.collapsed_thread_trees.remove(&root);
+        sidebar.update_entries(cx);
+    });
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert_eq!(
+            sidebar.session_group_move_availability(&first_group, cx),
+            (false, true)
+        );
+        assert_eq!(
+            sidebar.session_group_move_availability(&empty_group, cx),
+            (true, false)
+        );
+        assert!(matches!(sidebar.target_for_session_group(&first_group, cx), Some(SessionGroupThreadTarget::Open(workspace)) if workspace == workspace_b));
+        assert!(sidebar.target_for_session_group(&empty_group, cx).is_none());
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.move_session_group(first_group.clone(), GroupMoveDirection::Up, cx);
+        assert!(concrete_list.calls.borrow().is_empty());
+        sidebar.move_session_group(first_group.clone(), GroupMoveDirection::Down, cx);
+        assert_eq!(
+            sidebar.session_group_move_availability(&first_group, cx),
+            (false, false)
+        );
+        sidebar.move_session_group(empty_group.clone(), GroupMoveDirection::Up, cx);
+        assert_eq!(concrete_list.calls.borrow().as_slice(), ["move:z"]);
     });
     cx.run_until_parked();
-    let created = list
-        .groups
-        .borrow()
-        .first()
-        .cloned()
-        .expect("group request");
-    assert_eq!(created.name, "Unnamed Group");
-    let key = sidebar.read_with(cx, |sidebar, _| {
-        let (key, _) = sidebar
-            .contents
-            .entries
-            .iter()
-            .find_map(|entry| match entry {
-                ListEntry::SessionGroupHeader { key, name, .. }
-                    if key.group_id == created.group_id =>
-                {
-                    Some((key.clone(), name.clone()))
-                }
-                _ => None,
-            })
-            .expect("empty group is shown");
-        assert_eq!(sidebar.renaming_session_group.as_ref(), Some(&key));
-        key
+    sidebar.read_with(cx, |sidebar, _| {
+        let entries = &sidebar.contents.entries;
+        let position = |id| entries.iter().position(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == id)).expect("thread");
+        let groups = entries.iter().enumerate().filter_map(|(index, entry)| match entry { ListEntry::SessionGroupHeader { key, .. } => Some((index, key.group_id.as_str())), _ => None }).collect::<Vec<_>>();
+        assert_eq!(groups.iter().map(|(_, id)| *id).collect::<Vec<_>>(), ["z", "a"]);
+        let projects = entries.iter().position(|entry| matches!(entry, ListEntry::ProjectsSection)).expect("projects");
+        assert!(groups[0].0 < position(root) && position(root) < position(child));
+        assert!(position(child) < groups[1].0 && groups[1].0 + 1 == projects && projects < position(plain));
+        assert_eq!(sidebar.contents.thread_tree.get(&child).expect("child tree").depth, 1);
+        assert_eq!(sidebar.contents.display_origin_labels.get(&child).map(|label| label.as_ref()), Some("project-b"));
     });
-    save_minute_thread("draft-session", "Draft", 1, &project, cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.collapsed_session_groups.insert(SessionGroupKey {
+            service_id: "test-service".into(),
+            group_id: "z".into(),
+        });
+        sidebar.update_entries(cx);
+    });
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(!sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == root || thread.metadata.thread_id == child)));
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == plain)));
+    });
+    let project_b_key = project_b.read_with(cx, |project, cx| project.project_group_key(cx));
+    sidebar.update(cx, |sidebar, cx| {
+        let threads = sidebar
+            .contents
+            .session_group_threads
+            .get_mut(&first_group)
+            .expect("group threads");
+        let recent = threads
+            .iter_mut()
+            .find(|thread| thread.metadata.thread_id == child)
+            .expect("child");
+        Arc::make_mut(recent).workspace = ThreadEntryWorkspace::Closed {
+            folder_paths: project_b_key.path_list().clone(),
+            project_group_key: project_b_key.clone(),
+        };
+        assert!(matches!(sidebar.target_for_session_group(&first_group, cx), Some(SessionGroupThreadTarget::Open(workspace)) if workspace == workspace_b));
+        let threads = sidebar
+            .contents
+            .session_group_threads
+            .get_mut(&first_group)
+            .expect("group threads");
+        let recent = threads
+            .iter_mut()
+            .find(|thread| thread.metadata.thread_id == child)
+            .expect("child");
+        let missing = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/not-open")]));
+        Arc::make_mut(recent).workspace = ThreadEntryWorkspace::Closed {
+            folder_paths: missing.path_list().clone(),
+            project_group_key: missing,
+        };
+        assert!(matches!(sidebar.target_for_session_group(&first_group, cx), Some(SessionGroupThreadTarget::Closed { project, .. }) if project == ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/not-open")]))));
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.save_session_group(first_group.clone(), "Renamed".into(), cx)
+    });
     cx.run_until_parked();
-    let draft = sidebar.read_with(cx, |sidebar, _| {
-        sidebar
-            .contents
-            .entries
-            .iter()
-            .find_map(|entry| match entry {
-                ListEntry::Thread(thread)
-                    if thread.metadata.session_id.as_ref()
-                        == Some(&acp::SessionId::new("draft-session")) =>
-                {
-                    Some(thread.clone())
-                }
-                _ => None,
-            })
-            .expect("draft fixture")
-    });
-    let mut draft = (*draft).clone();
-    draft.metadata.session_id = None;
-    let thread_id = draft.metadata.thread_id;
     cx.update(|_, cx| {
         let store = SessionGroups::try_global(cx).expect("groups");
-        store.update(cx, |store, _| {
-            store.set_pending_draft(
-                thread_id,
-                key.service_id.clone(),
-                serde_json::Map::from_iter([(
-                    "gorynych/group".into(),
-                    serde_json::json!({"projectKey":key.project_key, "groupId":key.group_id}),
-                )]),
-            )
-        });
-        let (_, memberships) = Sidebar::session_group_layout(
-            &project_key,
-            &session_project_key(&project_key),
-            &[Arc::new(draft)],
-            &HashMap::default(),
-            cx,
+        assert_eq!(
+            store
+                .read(cx)
+                .service_catalog("test-service")
+                .expect("catalog")[0]
+                .name,
+            "Renamed"
         );
-        assert_eq!(memberships.get(&thread_id), Some(&key));
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.delete_session_group(first_group.clone(), cx)
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let store = SessionGroups::try_global(cx).expect("groups");
+        assert!(
+            store
+                .read(cx)
+                .service_catalog("test-service")
+                .expect("catalog")
+                .iter()
+                .all(|group| group.group_id != "z")
+        );
+    });
+    assert_eq!(
+        concrete_list.calls.borrow().as_slice(),
+        ["move:z", "rename::z", "delete::z"]
+    );
+    let other_list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(ServiceGroupTestList {
+        service_id: "other-service",
+        ..Default::default()
+    });
+    cx.update(|_, cx| {
+        SessionGroups::try_global(cx)
+            .expect("groups")
+            .update(cx, |store, cx| {
+                store.register(
+                    SessionSource::local(AgentId::new("other-agent")),
+                    &other_list,
+                    cx,
+                );
+            })
+    });
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, _| {
+        let labels = sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::SessionGroupHeader {
+                    key, service_label, ..
+                } => Some((key.service_id.as_str(), service_label.as_deref())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            labels
+                .iter()
+                .any(|(id, label)| *id == "test-service" && *label == Some("Local (test-service)"))
+        );
+        assert!(
+            labels.iter().any(
+                |(id, label)| *id == "other-service" && *label == Some("Local (other-service)")
+            )
+        );
     });
 }
 
@@ -19730,7 +19994,7 @@ impl acp_thread::AgentConnection for GroupDraftTestConnection {
         Rc::new(self.inner.clone()).new_session(project, work_dirs, cx)
     }
     fn session_list(&self, _: &mut App) -> Option<Rc<dyn acp_thread::AgentSessionList>> {
-        Some(Rc::new(SessionGroupTestList::default()))
+        Some(Rc::new(ServiceGroupTestList::default()))
     }
     fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
         self
@@ -19755,48 +20019,128 @@ async fn test_group_plus_creates_root_with_initial_attributes_and_shows_empty_dr
         initial_attributes: initial_attributes.clone(),
     };
     open_thread_with_custom_connection(&panel, connection, cx);
-    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(SessionGroupTestList::default());
-    let project_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
-    let key = SessionGroupKey {
-        service_id: "test-service".into(),
-        project_key: session_project_key(&project_key),
-        group_id: "target".into(),
-    };
+    let service_list: Rc<dyn acp_thread::AgentSessionList> =
+        Rc::new(ServiceGroupTestList::default());
     cx.update(|_, cx| {
         SessionGroups::try_global(cx)
             .expect("groups")
             .update(cx, |store, cx| {
-                store.register(SessionSource::local(AgentId::new("group-agent")), &list, cx);
-                store.apply_group(
-                    &key.service_id,
-                    &key.project_key,
-                    acp_thread::SessionGroup {
-                        group_id: key.group_id.clone(),
-                        name: "Target".into(),
-                    },
+                store.register(
+                    SessionSource::local(AgentId::new("group-agent")),
+                    &service_list,
                     cx,
                 );
             });
     });
+    cx.run_until_parked();
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_thread_in_session_group(project_key.clone(), key.clone(), window, cx)
+        sidebar.view = SidebarView::Groups;
+        sidebar.update_entries(cx);
+        sidebar.selection = sidebar.contents.entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key.group_id == "a"));
+        assert!(sidebar.selection.is_some());
+        sidebar.new_thread_in_group(&NewThreadInGroup, window, cx);
     });
     cx.run_until_parked();
-    let calls = initial_attributes.lock().expect("attributes lock");
-    assert_eq!(calls.len(), 1);
-    assert_eq!(
-        calls[0].get("gorynych/group"),
-        Some(&serde_json::json!({"projectKey":key.project_key,"groupId":key.group_id}))
-    );
-    drop(calls);
+    {
+        let calls = initial_attributes.lock().expect("attributes lock");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].get("gorynych/group"),
+            Some(&serde_json::json!({"groupId":"a"}))
+        );
+    }
     let thread_id = panel.read_with(cx, |panel, cx| {
-        panel.active_thread_id(cx).expect("active draft")
+        panel.active_thread_id(cx).expect("group draft")
     });
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     sidebar.read_with(cx, |sidebar, _| {
-        let group_index = sidebar.contents.entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key: current, .. } if current == &key)).expect("group header");
-        let draft_index = sidebar.contents.entries.iter().position(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id)).expect("empty draft row");
-        assert_eq!(draft_index, group_index + 1);
+        let entries = &sidebar.contents.entries;
+        let header = entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key.group_id == "a")).expect("group header");
+        assert!(entries[header + 1..].iter().take_while(|entry| !matches!(entry, ListEntry::SessionGroupHeader { .. } | ListEntry::ProjectsSection)).any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id)));
+    });
+    let active_before =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let missing_paths = PathList::new(&[PathBuf::from("/not-open")]);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        let key = SessionGroupKey {
+            service_id: "test-service".into(),
+            group_id: "a".into(),
+        };
+        let thread = sidebar
+            .contents
+            .session_group_threads
+            .get_mut(&key)
+            .expect("group threads")
+            .first_mut()
+            .expect("group thread");
+        let thread = Arc::make_mut(thread);
+        thread.workspace = ThreadEntryWorkspace::Closed {
+            folder_paths: missing_paths.clone(),
+            project_group_key: ProjectGroupKey::new(None, missing_paths.clone()),
+        };
+        sidebar.new_thread_in_session_group(key, window, cx);
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |multi_workspace, _| {
+        assert_eq!(multi_workspace.workspace(), &active_before)
+    });
+    let fallback_thread = panel.read_with(cx, |panel, cx| {
+        panel.active_thread_id(cx).expect("fallback draft")
+    });
+    assert_ne!(fallback_thread, thread_id);
+    let fs = project.read_with(cx, |project, _| project.fs().clone());
+    fs.create_dir(Path::new("/closed-project"))
+        .await
+        .expect("closed project directory");
+    let closed_paths = PathList::new(&[PathBuf::from("/closed-project")]);
+    let closed_project = ProjectGroupKey::new(None, closed_paths.clone());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        let key = SessionGroupKey {
+            service_id: "test-service".into(),
+            group_id: "a".into(),
+        };
+        let thread = sidebar
+            .contents
+            .session_group_threads
+            .get_mut(&key)
+            .expect("group threads")
+            .first_mut()
+            .expect("group thread");
+        let thread = Arc::make_mut(thread);
+        thread.workspace = ThreadEntryWorkspace::Closed {
+            folder_paths: closed_paths.clone(),
+            project_group_key: closed_project.clone(),
+        };
+        thread.metadata.worktree_paths = WorktreePaths::from_folder_paths(&closed_paths);
+        sidebar.new_thread_in_session_group(key, window, cx);
+    });
+    cx.run_until_parked();
+    let reopened_thread = multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_eq!(
+            PathList::new(&multi_workspace.workspace().read(cx).root_paths(cx)),
+            closed_paths
+        );
+        let panel = multi_workspace
+            .workspace()
+            .read(cx)
+            .panel::<AgentPanel>(cx)
+            .expect("closed project agent panel");
+        panel
+            .read(cx)
+            .active_thread_id(cx)
+            .expect("a group thread should be created in the reopened project")
+    });
+    cx.update(|_, cx| {
+        let store = SessionGroups::try_global(cx).expect("groups");
+        let (service_id, attributes) = store
+            .read(cx)
+            .pending_draft(reopened_thread)
+            .expect("reopened group draft");
+        assert_eq!(service_id, "test-service");
+        assert_eq!(
+            attributes.get("gorynych/group"),
+            Some(&serde_json::json!({"groupId":"a"}))
+        );
     });
 }
 
