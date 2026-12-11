@@ -2414,6 +2414,29 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             "an empty project should fall back to another project"
         );
     });
+    let group = |id: &str| ListEntry::SessionGroupHeader {
+        key: SessionGroupKey {
+            service_id: "service".into(),
+            group_id: id.into(),
+        },
+        name: id.to_string().into(),
+        service_label: None,
+        has_running: false,
+        has_waiting: false,
+        has_notifications: false,
+    };
+    sidebar.update_in(cx, |sidebar, _window, _cx| {
+        sidebar.contents.entries = vec![group("one"), thread("a"), thread("b"), group("two"), thread("c"), ListEntry::ProjectsSection, header("/project"), thread("d")];
+        let session = |index| match sidebar.neighboring_activatable_entry(index) {
+            Some(ActivatableEntry::Thread { metadata, .. }) => metadata.session_id,
+            _ => None,
+        };
+        assert_eq!(session(2), Some(acp::SessionId::new("a")));
+        assert_eq!(session(4), Some(acp::SessionId::new("d")));
+        sidebar.contents.entries = vec![group("one"), thread("a"), thread("b"), ListEntry::ProjectsSection, thread("c")];
+        let neighbor = sidebar.neighboring_activatable_entry(2);
+        assert!(matches!(neighbor, Some(ActivatableEntry::Thread { metadata, .. }) if metadata.session_id == Some(acp::SessionId::new("a"))));
+    });
 }
 
 #[gpui::test]
@@ -19723,6 +19746,19 @@ async fn test_groups_view_places_trees_before_projects(cx: &mut TestAppContext) 
         service_id: "test-service".into(),
         group_id: "a".into(),
     };
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.fold_all(&editor::actions::FoldAll, window, cx);
+        assert!(sidebar.collapsed_session_groups.contains(&first_group));
+        assert!(sidebar.collapsed_session_groups.contains(&empty_group));
+        assert!(!sidebar.contents.entries.iter().any(
+            |entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == root)
+        ));
+        sidebar.unfold_all(&editor::actions::UnfoldAll, window, cx);
+        assert!(sidebar.collapsed_session_groups.is_empty());
+        assert!(sidebar.contents.entries.iter().any(
+            |entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == root)
+        ));
+    });
     sidebar.update(cx, |sidebar, cx| {
         sidebar.collapsed_session_groups.insert(first_group.clone());
         sidebar.collapsed_thread_trees.insert(root);
@@ -19769,14 +19805,8 @@ async fn test_groups_view_places_trees_before_projects(cx: &mut TestAppContext) 
             sidebar.session_group_move_availability(&empty_group, cx),
             (true, false)
         );
-        assert_eq!(
-            sidebar.workspace_for_session_group(&first_group, cx),
-            Some(workspace_b.clone())
-        );
-        assert_eq!(
-            sidebar.workspace_for_session_group(&empty_group, cx),
-            Some(workspace_a.clone())
-        );
+        assert!(matches!(sidebar.target_for_session_group(&first_group, cx), Some(SessionGroupThreadTarget::Open(workspace)) if workspace == workspace_b));
+        assert!(sidebar.target_for_session_group(&empty_group, cx).is_none());
     });
     sidebar.update(cx, |sidebar, cx| {
         sidebar.move_session_group(first_group.clone(), GroupMoveDirection::Up, cx);
@@ -19827,10 +19857,7 @@ async fn test_groups_view_places_trees_before_projects(cx: &mut TestAppContext) 
             folder_paths: project_b_key.path_list().clone(),
             project_group_key: project_b_key.clone(),
         };
-        assert_eq!(
-            sidebar.workspace_for_session_group(&first_group, cx),
-            Some(workspace_b.clone())
-        );
+        assert!(matches!(sidebar.target_for_session_group(&first_group, cx), Some(SessionGroupThreadTarget::Open(workspace)) if workspace == workspace_b));
         let threads = sidebar
             .contents
             .session_group_threads
@@ -19845,10 +19872,7 @@ async fn test_groups_view_places_trees_before_projects(cx: &mut TestAppContext) 
             folder_paths: missing.path_list().clone(),
             project_group_key: missing,
         };
-        assert_eq!(
-            sidebar.workspace_for_session_group(&first_group, cx),
-            Some(workspace_a.clone())
-        );
+        assert!(matches!(sidebar.target_for_session_group(&first_group, cx), Some(SessionGroupThreadTarget::Closed { project, .. }) if project == ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/not-open")]))));
     });
     sidebar.update(cx, |sidebar, cx| {
         sidebar.save_session_group(first_group.clone(), "Renamed".into(), cx)
@@ -20017,12 +20041,107 @@ async fn test_group_plus_creates_root_with_initial_attributes_and_shows_empty_dr
         sidebar.new_thread_in_group(&NewThreadInGroup, window, cx);
     });
     cx.run_until_parked();
-    let calls = initial_attributes.lock().expect("attributes lock");
-    assert_eq!(calls.len(), 1);
-    assert_eq!(
-        calls[0].get("gorynych/group"),
-        Some(&serde_json::json!({"groupId":"a"}))
-    );
+    {
+        let calls = initial_attributes.lock().expect("attributes lock");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].get("gorynych/group"),
+            Some(&serde_json::json!({"groupId":"a"}))
+        );
+    }
+    let thread_id = panel.read_with(cx, |panel, cx| {
+        panel.active_thread_id(cx).expect("group draft")
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, _| {
+        let entries = &sidebar.contents.entries;
+        let header = entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key.group_id == "a")).expect("group header");
+        assert!(entries[header + 1..].iter().take_while(|entry| !matches!(entry, ListEntry::SessionGroupHeader { .. } | ListEntry::ProjectsSection)).any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id)));
+    });
+    let active_before =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let missing_paths = PathList::new(&[PathBuf::from("/not-open")]);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        let key = SessionGroupKey {
+            service_id: "test-service".into(),
+            group_id: "a".into(),
+        };
+        let thread = sidebar
+            .contents
+            .session_group_threads
+            .get_mut(&key)
+            .expect("group threads")
+            .first_mut()
+            .expect("group thread");
+        let thread = Arc::make_mut(thread);
+        thread.workspace = ThreadEntryWorkspace::Closed {
+            folder_paths: missing_paths.clone(),
+            project_group_key: ProjectGroupKey::new(None, missing_paths.clone()),
+        };
+        sidebar.new_thread_in_session_group(key, window, cx);
+    });
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |multi_workspace, _| {
+        assert_eq!(multi_workspace.workspace(), &active_before)
+    });
+    let fallback_thread = panel.read_with(cx, |panel, cx| {
+        panel.active_thread_id(cx).expect("fallback draft")
+    });
+    assert_ne!(fallback_thread, thread_id);
+    let fs = project.read_with(cx, |project, _| project.fs().clone());
+    fs.create_dir(Path::new("/closed-project"))
+        .await
+        .expect("closed project directory");
+    let closed_paths = PathList::new(&[PathBuf::from("/closed-project")]);
+    let closed_project = ProjectGroupKey::new(None, closed_paths.clone());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        let key = SessionGroupKey {
+            service_id: "test-service".into(),
+            group_id: "a".into(),
+        };
+        let thread = sidebar
+            .contents
+            .session_group_threads
+            .get_mut(&key)
+            .expect("group threads")
+            .first_mut()
+            .expect("group thread");
+        let thread = Arc::make_mut(thread);
+        thread.workspace = ThreadEntryWorkspace::Closed {
+            folder_paths: closed_paths.clone(),
+            project_group_key: closed_project.clone(),
+        };
+        thread.metadata.worktree_paths = WorktreePaths::from_folder_paths(&closed_paths);
+        sidebar.new_thread_in_session_group(key, window, cx);
+    });
+    cx.run_until_parked();
+    let reopened_thread = multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_eq!(
+            PathList::new(&multi_workspace.workspace().read(cx).root_paths(cx)),
+            closed_paths
+        );
+        let panel = multi_workspace
+            .workspace()
+            .read(cx)
+            .panel::<AgentPanel>(cx)
+            .expect("closed project agent panel");
+        panel
+            .read(cx)
+            .active_thread_id(cx)
+            .expect("a group thread should be created in the reopened project")
+    });
+    cx.update(|_, cx| {
+        let store = SessionGroups::try_global(cx).expect("groups");
+        let (service_id, attributes) = store
+            .read(cx)
+            .pending_draft(reopened_thread)
+            .expect("reopened group draft");
+        assert_eq!(service_id, "test-service");
+        assert_eq!(
+            attributes.get("gorynych/group"),
+            Some(&serde_json::json!({"groupId":"a"}))
+        );
+    });
 }
 
 #[derive(Debug, PartialEq)]

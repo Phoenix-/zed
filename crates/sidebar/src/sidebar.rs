@@ -412,6 +412,14 @@ struct SessionGroupKey {
     group_id: String,
 }
 
+enum SessionGroupThreadTarget {
+    Open(Entity<Workspace>),
+    Closed {
+        folder_paths: PathList,
+        project: ProjectGroupKey,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenameTarget {
     Thread(ThreadId),
@@ -1736,11 +1744,11 @@ impl Sidebar {
         })
     }
 
-    fn workspace_for_session_group(
+    fn target_for_session_group(
         &self,
         key: &SessionGroupKey,
         cx: &App,
-    ) -> Option<Entity<Workspace>> {
+    ) -> Option<SessionGroupThreadTarget> {
         let multi_workspace = self.multi_workspace.upgrade()?;
         let multi_workspace = multi_workspace.read(cx);
         let recent = self
@@ -1756,32 +1764,48 @@ impl Sidebar {
                         .unwrap_or(thread.metadata.updated_at)
                 })
             });
-        recent
-            .and_then(|thread| match &thread.workspace {
-                ThreadEntryWorkspace::Open(workspace)
-                    if multi_workspace.workspaces().any(|open| open == workspace) =>
-                {
-                    Some(workspace.clone())
-                }
-                ThreadEntryWorkspace::Closed {
-                    project_group_key, ..
-                } => multi_workspace
-                    .workspace_for_paths(
-                        project_group_key.path_list(),
-                        project_group_key.host(),
-                        cx,
+        recent.and_then(|thread| match &thread.workspace {
+            ThreadEntryWorkspace::Open(workspace)
+                if multi_workspace.workspaces().any(|open| open == workspace) =>
+            {
+                Some(SessionGroupThreadTarget::Open(workspace.clone()))
+            }
+            ThreadEntryWorkspace::Closed {
+                folder_paths,
+                project_group_key,
+            } => multi_workspace
+                .workspace_for_paths(project_group_key.path_list(), project_group_key.host(), cx)
+                .or_else(|| {
+                    multi_workspace
+                        .workspaces()
+                        .find(|workspace| {
+                            workspace.read(cx).project_group_key(cx) == *project_group_key
+                        })
+                        .cloned()
+                })
+                .map(SessionGroupThreadTarget::Open)
+                .or_else(|| {
+                    (!folder_paths.is_empty() || !project_group_key.path_list().is_empty()).then(
+                        || SessionGroupThreadTarget::Closed {
+                            folder_paths: folder_paths.clone(),
+                            project: project_group_key.clone(),
+                        },
                     )
-                    .or_else(|| {
-                        multi_workspace
-                            .workspaces()
-                            .find(|workspace| {
-                                workspace.read(cx).project_group_key(cx) == *project_group_key
-                            })
-                            .cloned()
-                    }),
-                _ => None,
-            })
-            .or_else(|| Some(multi_workspace.workspace().clone()))
+                }),
+            ThreadEntryWorkspace::Open(_) => {
+                let project = ProjectGroupKey::from_worktree_paths(
+                    &thread.metadata.worktree_paths,
+                    thread.metadata.remote_connection.clone(),
+                );
+                let folder_paths = thread.metadata.folder_paths().clone();
+                (!folder_paths.is_empty() || !project.path_list().is_empty()).then_some(
+                    SessionGroupThreadTarget::Closed {
+                        folder_paths,
+                        project,
+                    },
+                )
+            }
+        })
     }
 
     fn new_thread_in_session_group(
@@ -1799,11 +1823,163 @@ impl Sidebar {
             self.group_operation_error("The session service is disconnected.", cx);
             return;
         }
-        let Some(workspace) = self.workspace_for_session_group(&key, cx) else {
+        match self.target_for_session_group(&key, cx) {
+            Some(SessionGroupThreadTarget::Open(workspace)) => {
+                let project = workspace.read(cx).project_group_key(cx);
+                self.create_group_thread_in_workspace(workspace, project, key, window, cx);
+            }
+            Some(SessionGroupThreadTarget::Closed {
+                folder_paths,
+                project,
+            }) => {
+                self.open_workspace_and_create_session_group_thread(
+                    folder_paths,
+                    project,
+                    key,
+                    window,
+                    cx,
+                );
+            }
+            None => {
+                if let Some(workspace) = self.active_workspace(cx) {
+                    let project = workspace.read(cx).project_group_key(cx);
+                    self.create_group_thread_in_workspace(workspace, project, key, window, cx);
+                }
+            }
+        }
+    }
+
+    fn open_workspace_and_create_session_group_thread(
+        &mut self,
+        folder_paths: PathList,
+        project: ProjectGroupKey,
+        key: SessionGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
             return;
         };
-        let project = workspace.read(cx).project_group_key(cx);
-        self.create_group_thread_in_workspace(workspace, project, key, window, cx);
+        let active = multi_workspace.read(cx).workspace().clone();
+        let fs = active.read(cx).app_state().fs.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let mut paths = folder_paths;
+            if project.host().is_none() {
+                let mut exists = false;
+                for path in paths.paths() {
+                    if fs
+                        .metadata(path)
+                        .await?
+                        .is_some_and(|metadata| metadata.is_dir)
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+                if !exists {
+                    paths = project.path_list().clone();
+                    for path in paths.paths() {
+                        if fs
+                            .metadata(path)
+                            .await?
+                            .is_some_and(|metadata| metadata.is_dir)
+                        {
+                            exists = true;
+                            break;
+                        }
+                    }
+                }
+                if !exists {
+                    this.update_in(cx, |this, window, cx| {
+                        if let Some(workspace) = this.active_workspace(cx) {
+                            let project = workspace.read(cx).project_group_key(cx);
+                            this.create_group_thread_in_workspace(
+                                workspace, project, key, window, cx,
+                            );
+                        }
+                    })?;
+                    return anyhow::Ok(());
+                }
+            }
+            let modal_workspace = active.clone();
+            let paths_to_check = paths.clone();
+            let host = project.host().cloned();
+            let project_for_open = project.clone();
+            let open_task = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+                multi_workspace.find_or_create_workspace(
+                    paths,
+                    host,
+                    Some(project_for_open),
+                    |options, window, cx| connect_remote(active, options, window, cx),
+                    None,
+                    OpenMode::Activate,
+                    None,
+                    window,
+                    cx,
+                )
+            })?;
+            let result = open_task.await;
+            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            match result {
+                Ok(workspace) => {
+                    let mut target_workspace = workspace;
+                    let mut target_project = project.clone();
+                    if project.host().is_some() {
+                        let checks = target_workspace.read_with(cx, |workspace, cx| {
+                            let project_entity = workspace.project().read(cx);
+                            paths_to_check
+                                .paths()
+                                .iter()
+                                .chain(project.path_list().paths())
+                                .map(|path| {
+                                    project_entity.host_path_is_dir(path, cx).ok_or_else(|| {
+                                        anyhow::anyhow!("Cannot inspect remote project path")
+                                    })
+                                })
+                                .collect::<anyhow::Result<Vec<_>>>()
+                        })?;
+                        let mut exists = false;
+                        for check in checks {
+                            if check.await? == Some(true) {
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if !exists {
+                            target_project = modal_workspace
+                                .read_with(cx, |workspace, cx| workspace.project_group_key(cx));
+                            target_workspace = modal_workspace.clone();
+                        }
+                    }
+                    this.update_in(cx, |this, window, cx| {
+                        this.create_group_thread_in_workspace(
+                            target_workspace,
+                            target_project,
+                            key,
+                            window,
+                            cx,
+                        );
+                    })?
+                }
+                Err(error) => {
+                    log::error!("Failed to open project for session group: {error:#}");
+                    this.update(cx, |this, cx| {
+                        this.group_operation_error("Failed to open project for session group.", cx)
+                    })?;
+                }
+            }
+            anyhow::Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                log::error!("Failed to create thread in session group: {error:#}");
+                this.update(cx, |this, cx| {
+                    this.group_operation_error("Failed to create thread in session group.", cx)
+                })
+                .log_err();
+            }
+        })
+        .detach();
     }
 
     fn save_session_group(&mut self, key: SessionGroupKey, name: String, cx: &mut Context<Self>) {
@@ -1880,6 +2056,36 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if workspace.read(cx).panel::<AgentPanel>(cx).is_none() {
+            let weak_workspace = workspace.downgrade();
+            let async_window_cx = window.to_async(cx);
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let panel = AgentPanel::load(weak_workspace.clone(), async_window_cx).await?;
+                weak_workspace.update_in(cx, |workspace, window, cx| {
+                    if workspace.panel::<AgentPanel>(cx).is_none() {
+                        workspace.add_panel(panel, window, cx);
+                    }
+                })?;
+                this.update_in(cx, |this, window, cx| {
+                    this.create_group_thread_in_workspace(workspace, project, key, window, cx);
+                })?;
+                anyhow::Ok(())
+            });
+            cx.spawn(async move |this, cx| {
+                if let Err(error) = task.await {
+                    log::error!("Failed to load agent panel for session group: {error:#}");
+                    this.update(cx, |this, cx| {
+                        this.group_operation_error(
+                            "Failed to load agent panel for session group.",
+                            cx,
+                        )
+                    })
+                    .log_err();
+                }
+            })
+            .detach();
+            return;
+        }
         let Some(store) = SessionGroups::try_global(cx) else {
             return;
         };
@@ -1918,11 +2124,11 @@ impl Sidebar {
                 multi_workspace.activate(workspace.clone(), None, window, cx)
             });
         }
-        workspace.update(cx, |workspace, cx| {
+        let created_thread_id = workspace.update(cx, |workspace, cx| {
             let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
-                return;
+                return None;
             };
-            panel.update(cx, |panel, cx| {
+            let thread_id = panel.update(cx, |panel, cx| {
                 let thread_id = ThreadId::new();
                 store.update(cx, |store, _| {
                     store.set_pending_draft(thread_id, key.service_id, attributes)
@@ -1938,9 +2144,19 @@ impl Sidebar {
                     cx,
                 );
                 panel.activate_retained_thread(thread_id, true, window, cx);
+                thread_id
             });
             workspace.focus_panel::<AgentPanel>(window, cx);
+            Some(thread_id)
         });
+        if let Some(thread_id) = created_thread_id {
+            self.active_entry = Some(ActiveEntry::Thread {
+                thread_id,
+                session_id: None,
+                workspace,
+            });
+            self.update_entries(cx);
+        }
     }
 
     fn start_renaming_session_group(
@@ -5491,6 +5707,17 @@ impl Sidebar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.view, SidebarView::Groups) {
+            if let Some(store) = SessionGroups::try_global(cx) {
+                for (service_id, groups) in store.read(cx).connected_service_catalogs() {
+                    self.collapsed_session_groups
+                        .extend(groups.into_iter().map(|group| SessionGroupKey {
+                            service_id: service_id.clone(),
+                            group_id: group.group_id,
+                        }));
+                }
+            }
+        }
         if let Some(mw) = self.multi_workspace.upgrade() {
             mw.update(cx, |mw, _cx| {
                 mw.set_all_groups_expanded(false);
@@ -5505,6 +5732,9 @@ impl Sidebar {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.view, SidebarView::Groups) {
+            self.collapsed_session_groups.clear();
+        }
         if let Some(mw) = self.multi_workspace.upgrade() {
             mw.update(cx, |mw, _cx| {
                 mw.set_all_groups_expanded(true);
@@ -5531,12 +5761,19 @@ impl Sidebar {
     }
 
     /// Find the entry to select after the entry at `current_position` is
-    /// removed: the nearest activatable entry in the same project section,
+    /// removed: the nearest activatable entry in the same section,
     /// below first, then above. Only when that section has no other
     /// activatable entry, the nearest one in the whole list.
     fn neighboring_activatable_entry(&self, current_position: usize) -> Option<ActivatableEntry> {
         let entries = &self.contents.entries;
-        let is_header = |entry: &ListEntry| matches!(entry, ListEntry::ProjectHeader { .. });
+        let is_header = |entry: &ListEntry| {
+            matches!(
+                entry,
+                ListEntry::ProjectHeader { .. }
+                    | ListEntry::SessionGroupHeader { .. }
+                    | ListEntry::ProjectsSection
+            )
+        };
 
         let section_start = entries
             .get(..current_position)?
