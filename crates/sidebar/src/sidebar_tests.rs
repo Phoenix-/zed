@@ -19591,6 +19591,7 @@ struct ServiceGroupTestList {
     service_id: &'static str,
     groups: std::cell::RefCell<Vec<acp_thread::SessionGroup>>,
     calls: std::cell::RefCell<Vec<String>>,
+    attributes: std::cell::RefCell<HashMap<acp::SessionId, acp_thread::SessionAttributes>>,
 }
 
 impl Default for ServiceGroupTestList {
@@ -19608,6 +19609,7 @@ impl Default for ServiceGroupTestList {
                 },
             ]),
             calls: Default::default(),
+            attributes: Default::default(),
         }
     }
 }
@@ -19657,15 +19659,33 @@ impl acp_thread::AgentSessionList for ServiceGroupTestList {
         self.calls
             .borrow_mut()
             .push(format!("rename:{project_key}:{}", group.group_id));
-        if let Some(existing) = self
-            .groups
-            .borrow_mut()
+        let mut groups = self.groups.borrow_mut();
+        if let Some(existing) = groups
             .iter_mut()
             .find(|existing| existing.group_id == group.group_id)
         {
             *existing = group.clone();
+        } else {
+            groups.push(group.clone());
         }
         Task::ready(Ok(group))
+    }
+    fn patch_session_attributes(
+        &self,
+        session_id: &acp::SessionId,
+        patch: acp_thread::SessionAttributes,
+        _: &mut App,
+    ) -> Task<anyhow::Result<acp_thread::SessionAttributes>> {
+        let mut all = self.attributes.borrow_mut();
+        let attributes = all.entry(session_id.clone()).or_default();
+        for (key, value) in patch {
+            if value.is_null() {
+                attributes.remove(&key);
+            } else {
+                attributes.insert(key, value);
+            }
+        }
+        Task::ready(Ok(attributes.clone()))
     }
     fn delete_group(
         &self,
@@ -20058,6 +20078,35 @@ async fn test_group_plus_creates_root_with_initial_attributes_and_shows_empty_dr
         let header = entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key.group_id == "a")).expect("group header");
         assert!(entries[header + 1..].iter().take_while(|entry| !matches!(entry, ListEntry::SessionGroupHeader { .. } | ListEntry::ProjectsSection)).any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id)));
     });
+    let (target, service_id, _, _) = sidebar.read_with(cx, |sidebar, cx| {
+        let thread = sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id => Some(thread),
+                _ => None,
+            })
+            .expect("draft row");
+        sidebar
+            .session_group_move_choices(thread, cx)
+            .expect("draft group choices")
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.move_session_to_group(target.clone(), service_id.clone(), Some("z".into()), cx)
+    });
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, _| {
+        let entries = &sidebar.contents.entries;
+        let header = entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key.group_id == "z")).expect("target group");
+        assert!(entries[header + 1..].iter().take_while(|entry| !matches!(entry, ListEntry::SessionGroupHeader { .. } | ListEntry::ProjectsSection)).any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id)));
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.move_session_to_group(target, service_id, Some("a".into()), cx)
+    });
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     let active_before =
         multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
     let missing_paths = PathList::new(&[PathBuf::from("/not-open")]);
@@ -20421,4 +20470,357 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext) 
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     cx.run_until_parked();
     visible_entries_as_strings(sidebar, cx)
+}
+
+#[gpui::test]
+async fn test_create_and_move_service_groups(cx: &mut TestAppContext) {
+    let (_fs, project) = init_multi_project_test(&["/group-project"], cx).await;
+    cx.update(|cx| {
+        agent_ui::thread_parent_store::ThreadParentStore::init_global(cx);
+        agent_ui::session_groups::init(cx);
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
+    let other_source = SessionSource::local(AgentId::new("other-agent"));
+    let first = Rc::new(ServiceGroupTestList::default());
+    let second = Rc::new(ServiceGroupTestList {
+        service_id: "other-service",
+        ..Default::default()
+    });
+    let first_list: Rc<dyn acp_thread::AgentSessionList> = first.clone();
+    let second_list: Rc<dyn acp_thread::AgentSessionList> = second.clone();
+    cx.update(|_, cx| {
+        SessionGroups::try_global(cx)
+            .expect("groups")
+            .update(cx, |store, cx| {
+                store.register(source.clone(), &first_list, cx);
+                store.register(other_source.clone(), &second_list, cx);
+                store.set_attributes(&source, acp::SessionId::new("root"), Default::default(), cx);
+            });
+    });
+    save_minute_thread("root", "Root", 1, &project, cx);
+    save_minute_thread("child", "Child", 2, &project, cx);
+    set_thread_parent("child", "root", cx);
+    cx.run_until_parked();
+    let root = thread_id_for_session("root", cx);
+    let child = thread_id_for_session("child", cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.view = SidebarView::Groups;
+        sidebar.update_entries(cx);
+    });
+    sidebar.read_with(cx, |sidebar, cx| {
+        let thread = sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::Thread(thread) if thread.metadata.thread_id == child => Some(thread),
+                _ => None,
+            })
+            .expect("child");
+        let (target, service, groups, missing) = sidebar
+            .session_group_move_choices(thread, cx)
+            .expect("move choices");
+        assert!(matches!(target, SessionGroupMoveTarget::Session { source: actual_source, session_id } if actual_source == source && session_id == acp::SessionId::new("root")));
+        assert_eq!(service, "test-service");
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| group.group_id.as_str())
+                .collect::<Vec<_>>(),
+            ["z", "a"]
+        );
+        assert!(!missing);
+    });
+    set_thread_parent("root", "missing-parent", cx);
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, cx| {
+        let thread = sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::Thread(thread) if thread.metadata.thread_id == child => Some(thread),
+                _ => None,
+            })
+            .expect("child");
+        assert!(
+            sidebar
+                .session_group_move_choices(thread, cx)
+                .expect("move choices")
+                .3
+        );
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.move_session_to_group(
+            SessionGroupMoveTarget::Session {
+                source: source.clone(),
+                session_id: acp::SessionId::new("root"),
+            },
+            "test-service".into(),
+            Some("a".into()),
+            cx,
+        )
+    });
+    assert!(
+        !first
+            .attributes
+            .borrow()
+            .contains_key(&acp::SessionId::new("root"))
+    );
+    cx.update(|_, cx| {
+        ThreadParentStore::global(cx).update(cx, |store, cx| {
+            store.set_parent_session_id(source.clone(), acp::SessionId::new("root"), None, cx);
+        });
+    });
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.move_session_to_group(
+            SessionGroupMoveTarget::Session {
+                source: source.clone(),
+                session_id: acp::SessionId::new("root"),
+            },
+            "test-service".into(),
+            Some("deleted-group".into()),
+            cx,
+        )
+    });
+    assert!(
+        !first
+            .attributes
+            .borrow()
+            .contains_key(&acp::SessionId::new("root"))
+    );
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.move_session_to_group(
+            SessionGroupMoveTarget::Session {
+                source: source.clone(),
+                session_id: acp::SessionId::new("root"),
+            },
+            "test-service".into(),
+            Some("a".into()),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, _| {
+        let entries = &sidebar.contents.entries;
+        let header = entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key.service_id == "test-service" && key.group_id == "a")).expect("group");
+        assert!(entries[header + 1..].iter().take_while(|entry| !matches!(entry, ListEntry::SessionGroupHeader { .. } | ListEntry::ProjectsSection)).any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == root)));
+        assert!(entries[header + 1..].iter().take_while(|entry| !matches!(entry, ListEntry::SessionGroupHeader { .. } | ListEntry::ProjectsSection)).any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == child)));
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.move_session_to_group(
+            SessionGroupMoveTarget::Session {
+                source: source.clone(),
+                session_id: acp::SessionId::new("root"),
+            },
+            "test-service".into(),
+            None,
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, _| {
+        let entries = &sidebar.contents.entries;
+        let projects = entries
+            .iter()
+            .position(|entry| matches!(entry, ListEntry::ProjectsSection))
+            .expect("projects");
+        assert!(entries[projects + 1..].iter().any(
+            |entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == root)
+        ));
+        assert!(entries[projects + 1..].iter().any(
+            |entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == child)
+        ));
+    });
+    let child_index = sidebar.update(cx, |sidebar, _| {
+        let index = sidebar.contents.entries.iter().position(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == child)).expect("child row");
+        sidebar.list_state.scroll_to_reveal_item(index);
+        index
+    });
+    simulate_frames(cx);
+    let bounds = sidebar
+        .read_with(cx, |sidebar, _| {
+            sidebar.list_state.bounds_for_item(child_index)
+        })
+        .expect("child bounds");
+    cx.simulate_mouse_down(
+        bounds.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        bounds.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    simulate_frames(cx);
+    cx.dispatch_action(SelectFirst);
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    simulate_frames(cx);
+    cx.dispatch_action(SelectLast);
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    cx.simulate_input("From thread");
+    cx.dispatch_action(editor::actions::Newline);
+    cx.run_until_parked();
+    let new_group_id = first
+        .groups
+        .borrow()
+        .iter()
+        .find(|group| group.name == "From thread")
+        .expect("new group")
+        .group_id
+        .clone();
+    assert_eq!(
+        first
+            .attributes
+            .borrow()
+            .get(&acp::SessionId::new("root"))
+            .and_then(|attributes| attributes.get("gorynych/group")),
+        Some(&serde_json::json!({"groupId":new_group_id}))
+    );
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, _| {
+        let entries = &sidebar.contents.entries;
+        let header = entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key.group_id == new_group_id)).expect("new group header");
+        assert!(entries[header + 1..].iter().take_while(|entry| !matches!(entry, ListEntry::SessionGroupHeader { .. } | ListEntry::ProjectsSection)).any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == root)));
+    });
+    let draft_id = ThreadId::new();
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.move_session_to_group(
+            SessionGroupMoveTarget::Draft {
+                source: source.clone(),
+                thread_id: draft_id,
+            },
+            "test-service".into(),
+            Some("a".into()),
+            cx,
+        );
+    });
+    cx.update(|_, cx| {
+        let store = SessionGroups::try_global(cx).expect("groups");
+        let (service, attributes) = store
+            .read(cx)
+            .pending_draft(draft_id)
+            .expect("draft attributes");
+        assert_eq!(service, "test-service");
+        assert_eq!(
+            attributes.get("gorynych/group"),
+            Some(&serde_json::json!({"groupId":"a"}))
+        );
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.move_session_to_group(
+            SessionGroupMoveTarget::Draft {
+                source: source.clone(),
+                thread_id: draft_id,
+            },
+            "test-service".into(),
+            None,
+            cx,
+        );
+    });
+    cx.update(|_, cx| {
+        let store = SessionGroups::try_global(cx).expect("groups");
+        assert!(
+            !store
+                .read(cx)
+                .pending_draft(draft_id)
+                .expect("draft attributes")
+                .1
+                .contains_key("gorynych/group")
+        );
+    });
+    let group_menu = cx.update(|window, cx| {
+        Sidebar::session_group_context_menu(
+            sidebar.downgrade(),
+            SessionGroupKey {
+                service_id: "other-service".into(),
+                group_id: "z".into(),
+            },
+            "First".into(),
+            window,
+            cx,
+        )
+    });
+    group_menu.update_in(cx, |menu, window, cx| {
+        menu.select_first(&SelectFirst, window, cx);
+        menu.confirm(&Confirm, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("From group");
+    cx.dispatch_action(editor::actions::Newline);
+    cx.run_until_parked();
+    assert!(
+        second
+            .groups
+            .borrow()
+            .iter()
+            .any(|group| group.name == "From group")
+    );
+    assert!(
+        !first
+            .groups
+            .borrow()
+            .iter()
+            .any(|group| group.name == "From group")
+    );
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.view = SidebarView::ThreadList;
+        sidebar.update_entries(cx);
+    });
+    cx.draw(
+        gpui::point(px(0.), px(0.)),
+        gpui::size(px(800.), px(800.)),
+        |_, _| sidebar.clone().into_any_element(),
+    );
+    let project_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let handle = project_menu_handle(&sidebar, &project_key, cx);
+    confirm_project_menu_row(&handle, 0, cx);
+    cx.run_until_parked();
+    cx.simulate_input("From project");
+    cx.dispatch_action(editor::actions::Newline);
+    cx.run_until_parked();
+    assert!(
+        first
+            .groups
+            .borrow()
+            .iter()
+            .any(|group| group.name == "From project")
+    );
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.view = SidebarView::Groups;
+        sidebar.update_entries(cx);
+    });
+    cx.draw(
+        gpui::point(px(0.), px(0.)),
+        gpui::size(px(800.), px(800.)),
+        |_, _| sidebar.clone().into_any_element(),
+    );
+    let bounds = cx
+        .debug_bounds("projects-new-group")
+        .expect("projects button");
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_input("From projects");
+    cx.dispatch_action(editor::actions::Newline);
+    cx.run_until_parked();
+    assert!(
+        first
+            .groups
+            .borrow()
+            .iter()
+            .any(|group| group.name == "From projects")
+    );
 }
