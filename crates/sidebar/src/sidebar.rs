@@ -144,6 +144,7 @@ struct SerializedSidebar {
 #[derive(Debug, Default)]
 enum SidebarView {
     #[default]
+    Groups,
     ThreadList,
     Archive(Entity<ThreadsArchiveView>),
 }
@@ -379,6 +380,7 @@ impl ThreadEntry {
 
 #[derive(Clone)]
 enum ListEntry {
+    ProjectsSection,
     ProjectHeader {
         key: ProjectGroupKey,
         label: SharedString,
@@ -404,7 +406,6 @@ enum ListEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SessionGroupKey {
     service_id: String,
-    project_key: String,
     group_id: String,
 }
 
@@ -446,7 +447,9 @@ impl RenameTarget {
                 Self::Terminal(terminal.metadata.terminal_id),
                 terminal.metadata.editable_title(),
             )),
-            ListEntry::ProjectHeader { .. } | ListEntry::SessionGroupHeader { .. } => None,
+            ListEntry::ProjectsSection
+            | ListEntry::ProjectHeader { .. }
+            | ListEntry::SessionGroupHeader { .. } => None,
         }
     }
 }
@@ -472,7 +475,9 @@ impl ActivatableEntry {
                 metadata: terminal.metadata.clone(),
                 workspace: terminal.workspace.clone(),
             }),
-            ListEntry::ProjectHeader { .. } | ListEntry::SessionGroupHeader { .. } => None,
+            ListEntry::ProjectsSection
+            | ListEntry::ProjectHeader { .. }
+            | ListEntry::SessionGroupHeader { .. } => None,
         }
     }
 }
@@ -484,7 +489,8 @@ impl ListEntry {
             ListEntry::Thread(thread_entry) => thread_entry.metadata.session_id.as_ref(),
             ListEntry::Terminal(_)
             | ListEntry::ProjectHeader { .. }
-            | ListEntry::SessionGroupHeader { .. } => None,
+            | ListEntry::SessionGroupHeader { .. }
+            | ListEntry::ProjectsSection => None,
         }
     }
 
@@ -506,7 +512,7 @@ impl ListEntry {
                 .workspaces_for_project_group(key, cx)
                 .cloned()
                 .collect(),
-            ListEntry::SessionGroupHeader { .. } => Vec::new(),
+            ListEntry::SessionGroupHeader { .. } | ListEntry::ProjectsSection => Vec::new(),
         }
     }
 }
@@ -539,6 +545,7 @@ struct SidebarContents {
 /// height-affecting state here.
 #[derive(Debug, PartialEq, Eq)]
 enum EntryShape {
+    ProjectsSection,
     ProjectHeader {
         key: ProjectGroupKey,
         // Toggles the "No threads yet" empty-state row when not collapsed.
@@ -1005,6 +1012,7 @@ pub struct Sidebar {
     collapsed_session_groups: HashSet<SessionGroupKey>,
     renaming_session_group: Option<SessionGroupKey>,
     view: SidebarView,
+    list_view_groups: bool,
     restoring_tasks: HashMap<agent_ui::ThreadId, Task<()>>,
     recent_projects_popover_handle: PopoverMenuHandle<SidebarRecentProjects>,
     project_header_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
@@ -1180,6 +1188,7 @@ impl Sidebar {
             collapsed_session_groups: HashSet::new(),
             renaming_session_group: None,
             view: SidebarView::default(),
+            list_view_groups: true,
             restoring_tasks: HashMap::new(),
             recent_projects_popover_handle: PopoverMenuHandle::default(),
             project_header_menu_handles: HashMap::new(),
@@ -1651,7 +1660,7 @@ impl Sidebar {
             return;
         };
         let task = list.set_group(
-            &key.project_key,
+            "",
             acp_thread::SessionGroup {
                 group_id: key.group_id.clone(),
                 name,
@@ -1662,8 +1671,8 @@ impl Sidebar {
             let result = task.await;
             this.update(cx, |this, cx| match result {
                 Ok(group) => store.update(cx, |store, cx| {
-                    store.apply_group(&key.service_id, &key.project_key, group, cx);
-                    store.refresh(list, key.project_key.clone(), cx);
+                    store.apply_group(&key.service_id, "", group, cx);
+                    store.refresh(list, String::new(), cx);
                 }),
                 Err(error) => {
                     log::error!("Failed to rename session group: {error:#}");
@@ -1683,12 +1692,12 @@ impl Sidebar {
             self.group_operation_error("The session service is disconnected.", cx);
             return;
         };
-        let task = list.delete_group(&key.project_key, &key.group_id, cx);
+        let task = list.delete_group("", &key.group_id, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
                 Ok(()) => store.update(cx, |store, cx| {
-                    store.refresh(list, key.project_key.clone(), cx);
+                    store.refresh(list, String::new(), cx);
                 }),
                 Err(error) => {
                     log::error!("Failed to delete session group: {error:#}");
@@ -1782,7 +1791,7 @@ impl Sidebar {
         let membership = if service_wide {
             serde_json::json!({"groupId": key.group_id})
         } else {
-            serde_json::json!({"projectKey": key.project_key, "groupId": key.group_id})
+            serde_json::json!({"projectKey": session_project_key(&project), "groupId": key.group_id})
         };
         let attributes = serde_json::Map::from_iter([("gorynych/group".into(), membership)]);
         if let Some(multi_workspace) = self.multi_workspace.upgrade() {
@@ -2340,9 +2349,60 @@ impl Sidebar {
             &make_thread_entry,
             cx,
         );
-        let display_origin_labels = placement.labels;
+        let mut display_origin_labels = placement.labels;
         let display_parents = placement.parents;
-        let _display_roots = placement.roots;
+        let display_roots = placement.roots;
+        if matches!(self.view, SidebarView::Groups) && query.is_empty() {
+            let (catalogs, mut grouped) = thread_tree::partition_service_groups(
+                &mut group_rows,
+                &display_roots,
+                &mut display_origin_labels,
+                cx,
+            );
+            for (service_id, catalog) in catalogs {
+                for group in catalog {
+                    let key = SessionGroupKey {
+                        service_id: service_id.clone(),
+                        group_id: group.group_id,
+                    };
+                    let threads = grouped
+                        .remove(&(key.service_id.clone(), key.group_id.clone()))
+                        .unwrap_or_default();
+                    entries.push(ListEntry::SessionGroupHeader {
+                        key: key.clone(),
+                        name: group.name.into(),
+                        has_running: threads
+                            .iter()
+                            .any(|thread| thread.status == AgentThreadStatus::Running),
+                        has_waiting: threads.iter().any(|thread| {
+                            thread.status == AgentThreadStatus::WaitingForConfirmation
+                        }),
+                        has_notifications: threads
+                            .iter()
+                            .any(|thread| notified_threads.contains(&thread.metadata.thread_id)),
+                    });
+                    if !self.collapsed_session_groups.contains(&key) {
+                        let start = entries.len();
+                        Self::push_entries_by_display_time(
+                            &mut entries,
+                            Vec::new(),
+                            threads,
+                            &mut current_session_ids,
+                            &mut current_thread_ids,
+                        );
+                        thread_tree::nest_group_rows(
+                            &mut entries,
+                            start,
+                            &self.collapsed_thread_trees,
+                            &mut thread_tree,
+                            &display_parents,
+                            cx,
+                        );
+                    }
+                }
+            }
+            entries.push(ListEntry::ProjectsSection);
+        }
         for group in group_rows {
             let group_key = &group.key;
             let label = group.label;
@@ -2637,6 +2697,7 @@ impl Sidebar {
             ),
             ListEntry::Terminal(terminal) => EntryShape::Terminal(terminal.metadata.terminal_id),
             ListEntry::SessionGroupHeader { key, .. } => EntryShape::SessionGroup(key.clone()),
+            ListEntry::ProjectsSection => EntryShape::ProjectsSection,
         })
     }
 
@@ -2723,11 +2784,10 @@ impl Sidebar {
             .iter()
             .position(|entry| matches!(entry, ListEntry::Thread(_) | ListEntry::Terminal(_)))
             .or_else(|| {
-                if self.contents.entries.is_empty() {
-                    None
-                } else {
-                    Some(0)
-                }
+                self.contents
+                    .entries
+                    .iter()
+                    .position(|entry| !matches!(entry, ListEntry::ProjectsSection))
             });
     }
 
@@ -2753,6 +2813,11 @@ impl Sidebar {
             .is_some_and(|active| active.matches_entry(entry));
 
         let rendered = match entry {
+            ListEntry::ProjectsSection => h_flex()
+                .px_2()
+                .h(Tab::content_height(cx))
+                .child(Label::new("Projects"))
+                .into_any_element(),
             ListEntry::ProjectHeader {
                 key,
                 label,
@@ -2822,7 +2887,7 @@ impl Sidebar {
                             _ => None,
                         });
                 let new_thread_key = key.clone();
-                let new_thread_button = (!key.group_id.is_empty()).then(|| {
+                let new_thread_button = false.then(|| {
                     IconButton::new(
                         SharedString::from(format!("session-group-new-thread-{ix}")),
                         IconName::Plus,
@@ -2841,7 +2906,7 @@ impl Sidebar {
                         }
                     }))
                 });
-                let menu = (!key.group_id.is_empty()).then(|| {
+                let menu = false.then(|| {
                     PopoverMenu::new(SharedString::from(format!("session-group-menu-{ix}")))
                         .with_handle(menu_handle)
                         .on_open(Rc::new({
@@ -4362,11 +4427,16 @@ impl Sidebar {
     }
 
     fn select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
-        let next = match self.selection {
-            Some(ix) if ix + 1 < self.contents.entries.len() => ix + 1,
-            Some(_) if !self.contents.entries.is_empty() => 0,
-            None if !self.contents.entries.is_empty() => 0,
-            _ => return,
+        let length = self.contents.entries.len();
+        if length == 0 {
+            return;
+        }
+        let start = self.selection.map_or(0, |index| (index + 1) % length);
+        let Some(next) = (0..length)
+            .map(|offset| (start + offset) % length)
+            .find(|index| !matches!(self.contents.entries[*index], ListEntry::ProjectsSection))
+        else {
+            return;
         };
         self.selection = Some(next);
         self.list_state.scroll_to_reveal_item(next);
@@ -4381,30 +4451,54 @@ impl Sidebar {
                 cx.notify();
             }
             Some(ix) => {
-                self.selection = Some(ix - 1);
-                self.list_state.scroll_to_reveal_item(ix - 1);
-                cx.notify();
+                if let Some(previous) = (0..ix).rev().find(|index| {
+                    !matches!(self.contents.entries[*index], ListEntry::ProjectsSection)
+                }) {
+                    self.selection = Some(previous);
+                    self.list_state.scroll_to_reveal_item(previous);
+                    cx.notify();
+                } else {
+                    self.selection = None;
+                    self.filter_editor.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                }
             }
             None if !self.contents.entries.is_empty() => {
-                let last = self.contents.entries.len() - 1;
-                self.selection = Some(last);
-                self.list_state.scroll_to_reveal_item(last);
-                cx.notify();
+                if let Some(last) = self
+                    .contents
+                    .entries
+                    .iter()
+                    .rposition(|entry| !matches!(entry, ListEntry::ProjectsSection))
+                {
+                    self.selection = Some(last);
+                    self.list_state.scroll_to_reveal_item(last);
+                    cx.notify();
+                }
             }
             None => {}
         }
     }
 
     fn select_first(&mut self, _: &SelectFirst, _window: &mut Window, cx: &mut Context<Self>) {
-        if !self.contents.entries.is_empty() {
-            self.selection = Some(0);
-            self.list_state.scroll_to_reveal_item(0);
+        if let Some(first) = self
+            .contents
+            .entries
+            .iter()
+            .position(|entry| !matches!(entry, ListEntry::ProjectsSection))
+        {
+            self.selection = Some(first);
+            self.list_state.scroll_to_reveal_item(first);
             cx.notify();
         }
     }
 
     fn select_last(&mut self, _: &SelectLast, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(last) = self.contents.entries.len().checked_sub(1) {
+        if let Some(last) = self
+            .contents
+            .entries
+            .iter()
+            .rposition(|entry| !matches!(entry, ListEntry::ProjectsSection))
+        {
             self.selection = Some(last);
             self.list_state.scroll_to_reveal_item(last);
             cx.notify();
@@ -4422,6 +4516,7 @@ impl Sidebar {
         };
 
         match entry {
+            ListEntry::ProjectsSection => {}
             ListEntry::ProjectHeader { key, .. } => {
                 let key = key.clone();
                 self.toggle_collapse(&key, window, cx);
@@ -5189,7 +5284,7 @@ impl Sidebar {
                     }
                 }
             }
-            None => {}
+            None | Some(ListEntry::ProjectsSection) => {}
         }
     }
 
@@ -5218,7 +5313,7 @@ impl Sidebar {
                     Some(ListEntry::ProjectHeader { .. } | ListEntry::SessionGroupHeader { .. })
                 )
             }),
-            None => None,
+            None | Some(ListEntry::ProjectsSection) => None,
         };
 
         if let Some(header_ix) = header_ix {
@@ -6665,7 +6760,9 @@ impl Sidebar {
                 }
                 ListEntry::Thread(thread) => Sidebar::thread_display_time(&thread.metadata),
                 ListEntry::Terminal(terminal) => terminal.metadata.created_at,
-                ListEntry::ProjectHeader { .. } | ListEntry::SessionGroupHeader { .. } => {
+                ListEntry::ProjectsSection
+                | ListEntry::ProjectHeader { .. }
+                | ListEntry::SessionGroupHeader { .. } => {
                     unreachable!()
                 }
             }
@@ -6723,7 +6820,7 @@ impl Sidebar {
                     current_header_label = Some(label.clone());
                     None
                 }
-                ListEntry::SessionGroupHeader { .. } => None,
+                ListEntry::SessionGroupHeader { .. } | ListEntry::ProjectsSection => None,
                 ListEntry::Thread(thread) => {
                     if thread.draft == Some(DraftKind::Empty) {
                         return None;
@@ -8245,7 +8342,9 @@ impl Sidebar {
                 let workspace = terminal.workspace.clone();
                 self.activate_terminal_entry(metadata, workspace, true, window, cx);
             }
-            ListEntry::ProjectHeader { .. } | ListEntry::SessionGroupHeader { .. } => {}
+            ListEntry::ProjectsSection
+            | ListEntry::ProjectHeader { .. }
+            | ListEntry::SessionGroupHeader { .. } => {}
         }
     }
 
@@ -8487,6 +8586,24 @@ impl Sidebar {
             .border_t_1()
             .border_color(cx.theme().colors().border)
             .child(self.render_sidebar_toggle_button(cx))
+            .when(!is_archive, |this| {
+                this.child(
+                    IconButton::new("groups-view", IconName::Folder)
+                        .icon_size(IconSize::Small)
+                        .toggle_state(matches!(self.view, SidebarView::Groups))
+                        .tooltip(Tooltip::text("Toggle Groups and Projects"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.list_view_groups = !this.list_view_groups;
+                            this.view = if !this.list_view_groups {
+                                SidebarView::ThreadList
+                            } else {
+                                SidebarView::Groups
+                            };
+                            this.update_entries(cx);
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 IconButton::new("history", IconName::Clock)
                     .icon_size(IconSize::Small)
@@ -8659,7 +8776,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         match &self.view {
-            SidebarView::ThreadList => {
+            SidebarView::ThreadList | SidebarView::Groups => {
                 self.show_archive(window, cx);
             }
             SidebarView::Archive(_) => self.show_thread_list(window, cx),
@@ -8736,7 +8853,11 @@ impl Sidebar {
     }
 
     fn show_thread_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.view = SidebarView::ThreadList;
+        self.view = if self.list_view_groups {
+            SidebarView::Groups
+        } else {
+            SidebarView::ThreadList
+        };
         self._subscriptions.clear();
         let handle = self.filter_editor.read(cx).focus_handle(cx);
         handle.focus(window, cx);
@@ -8876,7 +8997,7 @@ impl WorkspaceSidebar for Sidebar {
     }
 
     fn is_threads_list_view_active(&self) -> bool {
-        matches!(self.view, SidebarView::ThreadList)
+        matches!(self.view, SidebarView::ThreadList | SidebarView::Groups)
     }
 
     fn side(&self, cx: &App) -> SidebarSide {
@@ -8910,7 +9031,7 @@ impl WorkspaceSidebar for Sidebar {
             width: self.width_set_by_user.then(|| f32::from(self.width)),
             width_set_by_user: self.width_set_by_user,
             active_view: match self.view {
-                SidebarView::ThreadList => SerializedSidebarView::ThreadList,
+                SidebarView::ThreadList | SidebarView::Groups => SerializedSidebarView::ThreadList,
                 SidebarView::Archive(_) => SerializedSidebarView::History,
             },
         };
@@ -9002,6 +9123,12 @@ impl Render for Sidebar {
         let bg = color.background.blend(color.panel_background);
 
         let no_open_projects = !self.contents.has_open_projects;
+        let show_group_sections = matches!(self.view, SidebarView::Groups)
+            && self
+                .contents
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, ListEntry::SessionGroupHeader { .. }));
         let no_search_results = self.contents.entries.is_empty();
 
         v_flex()
@@ -9083,10 +9210,10 @@ impl Render for Sidebar {
             .when(self.side(cx) == SidebarSide::Right, |el| el.border_l_1())
             .border_color(color.border)
             .map(|this| match &self.view {
-                SidebarView::ThreadList => this
+                SidebarView::ThreadList | SidebarView::Groups => this
                     .child(self.render_sidebar_header(no_open_projects, window, cx))
                     .map(|this| {
-                        if no_open_projects {
+                        if no_open_projects && !show_group_sections {
                             this.child(self.render_empty_state(cx))
                         } else {
                             this.child(

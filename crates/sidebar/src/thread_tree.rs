@@ -265,6 +265,50 @@ pub(crate) struct DisplayRows {
     pub roots: HashMap<ThreadId, Arc<ThreadEntry>>,
 }
 
+type ServiceGroupMembership = (String, String);
+type ServiceCatalogs = Vec<(String, Vec<acp_thread::SessionGroup>)>;
+type ServiceGroupThreads = HashMap<ServiceGroupMembership, Vec<Arc<ThreadEntry>>>;
+
+pub(crate) fn partition_service_groups(
+    projects: &mut [GroupRows],
+    roots: &HashMap<ThreadId, Arc<ThreadEntry>>,
+    labels: &mut HashMap<ThreadId, SharedString>,
+    cx: &App,
+) -> (ServiceCatalogs, ServiceGroupThreads) {
+    let Some(store) = agent_ui::session_groups::SessionGroups::try_global(cx) else {
+        return (Vec::new(), HashMap::default());
+    };
+    let store = store.read(cx);
+    let catalogs = store.connected_service_catalogs();
+    let mut grouped: ServiceGroupThreads = HashMap::default();
+    for project in projects {
+        let project_label = project.label.clone();
+        project.threads.retain(|thread| {
+            let root = roots.get(&thread.metadata.thread_id).unwrap_or(thread);
+            let source = SessionSource::of_thread(&root.metadata);
+            let membership = store.service_group_for_thread(
+                &source,
+                root.metadata.session_id.as_ref(),
+                root.metadata.thread_id,
+            );
+            if let Some(membership) = membership.filter(|(service_id, group_id)| {
+                catalogs.iter().any(|(id, groups)| {
+                    id == service_id && groups.iter().any(|group| &group.group_id == group_id)
+                })
+            }) {
+                labels
+                    .entry(thread.metadata.thread_id)
+                    .or_insert_with(|| project_label.clone());
+                grouped.entry(membership).or_default().push(thread.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    (catalogs, grouped)
+}
+
 pub(crate) fn place_threads(
     group_rows: &mut Vec<GroupRows>,
     query: &str,
@@ -536,6 +580,7 @@ pub(crate) fn nest_group_rows(
             .cloned(),
         ListEntry::Terminal(_)
         | ListEntry::ProjectHeader { .. }
+        | ListEntry::ProjectsSection
         | ListEntry::SessionGroupHeader { .. } => None,
     };
     if !entries[group_start..]
@@ -584,7 +629,9 @@ pub(crate) fn nest_group_rows(
                 sort_time: terminal.metadata.created_at,
                 collapsed: false,
             },
-            ListEntry::ProjectHeader { .. } | ListEntry::SessionGroupHeader { .. } => TreeNode {
+            ListEntry::ProjectHeader { .. }
+            | ListEntry::ProjectsSection
+            | ListEntry::SessionGroupHeader { .. } => TreeNode {
                 agent_id: None,
                 host: None,
                 service_id: None,
@@ -712,6 +759,7 @@ impl Sidebar {
                 ListEntry::Thread(thread) => thread.metadata.thread_id == thread_id,
                 ListEntry::Terminal(_)
                 | ListEntry::ProjectHeader { .. }
+                | ListEntry::ProjectsSection
                 | ListEntry::SessionGroupHeader { .. } => false,
             };
             self.selection = entries
