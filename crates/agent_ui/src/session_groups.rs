@@ -169,6 +169,30 @@ impl SessionGroups {
         self.pending_drafts.get(&thread_id).cloned()
     }
 
+    pub fn service_group_for_thread(
+        &self,
+        source: &SessionSource,
+        session_id: Option<&acp::SessionId>,
+        thread_id: ThreadId,
+    ) -> Option<(String, String)> {
+        let (service_id, attributes) = match session_id {
+            Some(session_id) => (
+                self.list_for_source(source)?.service_id()?.to_owned(),
+                self.attributes(source, session_id)?.clone(),
+            ),
+            None => self.pending_draft(thread_id)?,
+        };
+        let group_id = attributes
+            .get("gorynych/group")?
+            .as_object()?
+            .get("groupId")?
+            .as_str()?;
+        self.service_catalog(&service_id)?
+            .iter()
+            .any(|group| group.group_id == group_id)
+            .then(|| (service_id, group_id.to_owned()))
+    }
+
     pub fn finish_pending_draft(&mut self, thread_id: ThreadId) {
         self.pending_drafts.remove(&thread_id);
     }
@@ -336,6 +360,25 @@ impl SessionGroups {
         self.catalogs
             .get(&CatalogKey::Service(service_id.to_owned()))
             .map(Vec::as_slice)
+    }
+
+    pub fn connected_service_catalogs(&self) -> Vec<(String, Vec<SessionGroup>)> {
+        let mut service_ids = self
+            .connections
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|list| list.is_alive() && list.supports_service_groups())
+            .filter_map(|list| list.service_id().map(str::to_owned))
+            .collect::<Vec<_>>();
+        service_ids.sort();
+        service_ids.dedup();
+        service_ids
+            .into_iter()
+            .filter_map(|service_id| {
+                let groups = self.service_catalog(&service_id)?.to_vec();
+                Some((service_id, groups))
+            })
+            .collect()
     }
 
     pub fn is_moving(&self, service_id: &str) -> bool {
@@ -748,7 +791,66 @@ mod tests {
             );
         });
         cx.run_until_parked();
+        let source = SessionSource::local(AgentId::new("first"));
+        let session_id = acp::SessionId::new("grouped");
+        let thread_id = ThreadId::new();
+        store.update(cx, |store, cx| {
+            store.set_attributes(
+                &source,
+                session_id.clone(),
+                serde_json::Map::from_iter([(
+                    "gorynych/group".into(),
+                    serde_json::json!({"groupId": "z"}),
+                )]),
+                cx,
+            );
+            assert_eq!(
+                store.service_group_for_thread(&source, Some(&session_id), thread_id),
+                Some(("first".into(), "z".into()))
+            );
+            let draft_id = ThreadId::new();
+            store.set_pending_draft(
+                draft_id,
+                "first".into(),
+                serde_json::Map::from_iter([(
+                    "gorynych/group".into(),
+                    serde_json::json!({"groupId": "missing"}),
+                )]),
+            );
+            assert_eq!(
+                store.service_group_for_thread(&source, None, draft_id),
+                None
+            );
+            store.set_pending_draft(
+                draft_id,
+                "first".into(),
+                serde_json::Map::from_iter([(
+                    "gorynych/group".into(),
+                    serde_json::json!({"groupId": "a"}),
+                )]),
+            );
+            assert_eq!(
+                store.service_group_for_thread(&source, None, draft_id),
+                Some(("first".into(), "a".into()))
+            );
+        });
         store.read_with(cx, |store, _| {
+            let catalogs = store.connected_service_catalogs();
+            assert_eq!(
+                catalogs
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .collect::<Vec<_>>(),
+                ["first", "second"]
+            );
+            assert_eq!(
+                catalogs[0]
+                    .1
+                    .iter()
+                    .map(|group| group.group_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["z", "a"]
+            );
             let first_project = store
                 .catalog("first", "project-one")
                 .expect("first catalog");
