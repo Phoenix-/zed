@@ -671,6 +671,13 @@ pub struct SessionGroup {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupMoveDirection {
+    Up,
+    Down,
+}
+
 pub type SessionAttributes = serde_json::Map<String, serde_json::Value>;
 
 pub trait AgentSessionList {
@@ -692,6 +699,17 @@ pub trait AgentSessionList {
     }
     fn supports_groups(&self) -> bool {
         false
+    }
+    fn supports_service_groups(&self) -> bool {
+        false
+    }
+    fn move_group(
+        &self,
+        _group_id: &str,
+        _direction: GroupMoveDirection,
+        _cx: &mut App,
+    ) -> Task<Result<()>> {
+        Task::ready(Err(anyhow::anyhow!("service groups not supported")))
     }
 
     fn get_session_attributes(

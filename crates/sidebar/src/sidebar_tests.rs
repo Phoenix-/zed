@@ -18218,7 +18218,7 @@ async fn test_regroup_preserves_keyboard_selection_and_skips_unslotted_rows(
 }
 
 #[gpui::test]
-async fn test_search_skips_hidden_intermediate_parent_and_keeps_group(cx: &mut TestAppContext) {
+async fn test_search_skips_hidden_intermediate_parent_in_native_view(cx: &mut TestAppContext) {
     let (fs, project_a) =
         init_multi_project_test(&["/project-a", "/project-b", "/project-c"], cx).await;
     cx.update(|cx| {
@@ -18276,11 +18276,9 @@ async fn test_search_skips_hidden_intermediate_parent_and_keeps_group(cx: &mut T
     sidebar.read_with(cx, |sidebar, _| {
         assert_eq!(sidebar.contents.thread_tree.get(&a).expect("a").depth, 0);
         assert_eq!(sidebar.contents.thread_tree.get(&c).expect("c").depth, 1);
-        let group = sidebar.contents.entries.iter().position(|entry| matches!(entry,
-            ListEntry::SessionGroupHeader { key, .. } if key.group_id == "root-group"
-        )).expect("root group");
-        assert!(matches!(&sidebar.contents.entries[group + 1], ListEntry::Thread(thread) if thread.metadata.thread_id == a));
-        assert!(matches!(&sidebar.contents.entries[group + 2], ListEntry::Thread(thread) if thread.metadata.thread_id == c));
+        assert!(!sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::SessionGroupHeader { .. })));
+        let parent = sidebar.contents.entries.iter().position(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == a)).expect("parent");
+        assert!(matches!(&sidebar.contents.entries[parent + 1], ListEntry::Thread(thread) if thread.metadata.thread_id == c));
     });
     type_in_search(&sidebar, "Needle C", cx);
     sidebar.read_with(cx, |sidebar, _| {
@@ -18289,10 +18287,16 @@ async fn test_search_skips_hidden_intermediate_parent_and_keeps_group(cx: &mut T
     type_in_search(&sidebar, "OnlyD", cx);
     let d = thread_id_for_session("d", cx);
     sidebar.read_with(cx, |sidebar, _| {
-        let group = sidebar.contents.entries.iter().position(|entry| matches!(entry,
-            ListEntry::SessionGroupHeader { key, .. } if key.group_id == "root-group"
-        )).expect("root group with filtered root");
-        assert!(matches!(&sidebar.contents.entries[group + 1], ListEntry::Thread(thread) if thread.metadata.thread_id == d));
+        assert!(sidebar.contents.entries.iter().any(
+            |entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == d)
+        ));
+        assert!(
+            !sidebar
+                .contents
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, ListEntry::SessionGroupHeader { .. }))
+        );
     });
 }
 
@@ -18517,9 +18521,13 @@ async fn test_cross_project_children_keep_their_workspace(cx: &mut TestAppContex
     });
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     sidebar.read_with(cx, |sidebar, _| {
-        let group = sidebar.contents.entries.iter().position(|entry| {
-            matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key.group_id == "parent-group")
-        }).expect("parent group");
+        assert!(
+            !sidebar
+                .contents
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, ListEntry::SessionGroupHeader { .. }))
+        );
         let parent = sidebar.contents.entries.iter().position(|entry| {
             matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == parent_id)
         }).expect("parent");
@@ -18532,7 +18540,10 @@ async fn test_cross_project_children_keep_their_workspace(cx: &mut TestAppContex
         let leaf = sidebar.contents.entries.iter().position(|entry| {
             matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == leaf_id)
         }).expect("leaf");
-        assert_eq!((parent, child, grandchild, leaf), (group + 1, group + 2, group + 3, group + 4));
+        assert_eq!(
+            (child, grandchild, leaf),
+            (parent + 1, parent + 2, parent + 3)
+        );
     });
 
     sidebar.update_in(cx, |sidebar, window, cx| {
@@ -19595,97 +19606,6 @@ impl acp_thread::AgentSessionList for SessionGroupTestList {
     }
 }
 
-#[gpui::test]
-async fn test_create_empty_group_and_layout_loading_draft(cx: &mut TestAppContext) {
-    let project = init_test_project("/my-project", cx).await;
-    cx.update(|cx| {
-        agent_ui::thread_parent_store::ThreadParentStore::init_global(cx);
-        agent_ui::session_groups::init(cx);
-    });
-    let list = Rc::new(SessionGroupTestList::default());
-    let dyn_list: Rc<dyn acp_thread::AgentSessionList> = list.clone();
-    let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
-    cx.update(|cx| {
-        SessionGroups::try_global(cx)
-            .expect("groups")
-            .update(cx, |store, cx| store.register(source, &dyn_list, cx));
-    });
-    let (multi_workspace, cx) =
-        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-    let sidebar = setup_sidebar(&multi_workspace, cx);
-    let project_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
-    sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_session_group(project_key.clone(), window, cx)
-    });
-    cx.run_until_parked();
-    let created = list
-        .groups
-        .borrow()
-        .first()
-        .cloned()
-        .expect("group request");
-    assert_eq!(created.name, "Unnamed Group");
-    let key = sidebar.read_with(cx, |sidebar, _| {
-        let (key, _) = sidebar
-            .contents
-            .entries
-            .iter()
-            .find_map(|entry| match entry {
-                ListEntry::SessionGroupHeader { key, name, .. }
-                    if key.group_id == created.group_id =>
-                {
-                    Some((key.clone(), name.clone()))
-                }
-                _ => None,
-            })
-            .expect("empty group is shown");
-        assert_eq!(sidebar.renaming_session_group.as_ref(), Some(&key));
-        key
-    });
-    save_minute_thread("draft-session", "Draft", 1, &project, cx);
-    cx.run_until_parked();
-    let draft = sidebar.read_with(cx, |sidebar, _| {
-        sidebar
-            .contents
-            .entries
-            .iter()
-            .find_map(|entry| match entry {
-                ListEntry::Thread(thread)
-                    if thread.metadata.session_id.as_ref()
-                        == Some(&acp::SessionId::new("draft-session")) =>
-                {
-                    Some(thread.clone())
-                }
-                _ => None,
-            })
-            .expect("draft fixture")
-    });
-    let mut draft = (*draft).clone();
-    draft.metadata.session_id = None;
-    let thread_id = draft.metadata.thread_id;
-    cx.update(|_, cx| {
-        let store = SessionGroups::try_global(cx).expect("groups");
-        store.update(cx, |store, _| {
-            store.set_pending_draft(
-                thread_id,
-                key.service_id.clone(),
-                serde_json::Map::from_iter([(
-                    "gorynych/group".into(),
-                    serde_json::json!({"projectKey":key.project_key, "groupId":key.group_id}),
-                )]),
-            )
-        });
-        let (_, memberships) = Sidebar::session_group_layout(
-            &project_key,
-            &session_project_key(&project_key),
-            &[Arc::new(draft)],
-            &HashMap::default(),
-            cx,
-        );
-        assert_eq!(memberships.get(&thread_id), Some(&key));
-    });
-}
-
 #[derive(Clone)]
 struct GroupDraftTestConnection {
     inner: StubAgentConnection,
@@ -19794,9 +19714,8 @@ async fn test_group_plus_creates_root_with_initial_attributes_and_shows_empty_dr
     });
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     sidebar.read_with(cx, |sidebar, _| {
-        let group_index = sidebar.contents.entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key: current, .. } if current == &key)).expect("group header");
-        let draft_index = sidebar.contents.entries.iter().position(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id)).expect("empty draft row");
-        assert_eq!(draft_index, group_index + 1);
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id)));
+        assert!(!sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::SessionGroupHeader { .. })));
     });
 }
 

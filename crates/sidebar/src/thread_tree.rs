@@ -253,7 +253,6 @@ pub(crate) fn display_placements(
 pub(crate) struct GroupRows {
     pub key: ProjectGroupKey,
     pub label: SharedString,
-    pub session_project_key: String,
     pub is_collapsed: bool,
     pub is_active: bool,
     pub threads: Vec<Arc<ThreadEntry>>,

@@ -2,16 +2,45 @@
 
 use std::rc::{Rc, Weak};
 
-use acp_thread::{AgentSessionList, SessionAttributes, SessionGroup};
+use acp_thread::{AgentSessionList, GroupMoveDirection, SessionAttributes, SessionGroup};
 use agent_client_protocol::v2::schema as acp;
 use collections::{HashMap, HashSet};
-use gpui::{App, AppContext as _, Context, Entity, Global};
+use gpui::{App, AppContext as _, Context, Entity, Global, Task};
 use remote::RemoteConnectionOptions;
 
 use crate::{session_auto_import::SessionSource, thread_metadata_store::ThreadId};
 
 struct GlobalSessionGroups(Entity<SessionGroups>);
 impl Global for GlobalSessionGroups {}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum CatalogKey {
+    Service(String),
+    Project(String, String),
+}
+
+impl CatalogKey {
+    fn new(service_id: &str, project_key: &str, service_wide: bool) -> Self {
+        if service_wide {
+            Self::Service(service_id.to_owned())
+        } else {
+            Self::Project(service_id.to_owned(), project_key.to_owned())
+        }
+    }
+
+    fn service_id(&self) -> &str {
+        match self {
+            Self::Service(service_id) | Self::Project(service_id, _) => service_id,
+        }
+    }
+
+    fn project_key(&self) -> &str {
+        match self {
+            Self::Service(_) => "",
+            Self::Project(_, project_key) => project_key,
+        }
+    }
+}
 
 pub fn init(cx: &mut App) {
     let store = cx.new(|_| SessionGroups::default());
@@ -22,9 +51,10 @@ pub fn init(cx: &mut App) {
 pub struct SessionGroups {
     connections: HashMap<SessionSource, Weak<dyn AgentSessionList>>,
     attributes: HashMap<(SessionSource, acp::SessionId), SessionAttributes>,
-    catalogs: HashMap<(String, String), Vec<SessionGroup>>,
-    pending: HashSet<(String, String)>,
-    dirty: HashSet<(String, String)>,
+    catalogs: HashMap<CatalogKey, Vec<SessionGroup>>,
+    pending: HashSet<CatalogKey>,
+    dirty: HashSet<CatalogKey>,
+    moving: HashSet<String>,
     pending_drafts: HashMap<ThreadId, (String, SessionAttributes)>,
 }
 
@@ -54,10 +84,13 @@ impl SessionGroups {
             let projects = self
                 .catalogs
                 .keys()
-                .filter(|(id, _)| Some(id.as_str()) == list.service_id())
-                .map(|(_, project)| project.clone())
+                .filter(|key| Some(key.service_id()) == list.service_id())
+                .map(|key| key.project_key().to_owned())
                 .collect::<Vec<_>>();
             self.connections.insert(source, Rc::downgrade(list));
+            if list.supports_service_groups() {
+                self.refresh(list.clone(), String::new(), cx);
+            }
             for project in projects {
                 self.refresh(list.clone(), project, cx);
             }
@@ -116,18 +149,29 @@ impl SessionGroups {
         group: SessionGroup,
         cx: &mut Context<Self>,
     ) {
-        let key = (service_id.to_owned(), project_key.to_owned());
+        let service_wide = self
+            .list_for_service(service_id)
+            .is_some_and(|list| list.supports_service_groups());
+        let key = CatalogKey::new(service_id, project_key, service_wide);
         if self.pending.contains(&key) {
             self.dirty.insert(key.clone());
         }
         let groups = self.catalogs.entry(key).or_default();
-        groups.retain(|existing| existing.group_id != group.group_id);
-        groups.push(group);
-        groups.sort_by(|left, right| {
-            left.name
-                .cmp(&right.name)
-                .then(left.group_id.cmp(&right.group_id))
-        });
+        if let Some(existing) = groups
+            .iter_mut()
+            .find(|existing| existing.group_id == group.group_id)
+        {
+            *existing = group;
+        } else {
+            groups.push(group);
+        }
+        if !service_wide {
+            groups.sort_by(|left, right| {
+                left.name
+                    .cmp(&right.name)
+                    .then(left.group_id.cmp(&right.group_id))
+            });
+        }
         cx.notify();
     }
 
@@ -201,18 +245,27 @@ impl SessionGroups {
         group_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let key = (service_id.to_owned(), project_key.to_owned());
+        let service_wide = self
+            .list_for_service(service_id)
+            .is_some_and(|list| list.supports_service_groups());
+        let key = CatalogKey::new(service_id, project_key, service_wide);
         if self.pending.contains(&key) {
             self.dirty.insert(key.clone());
         }
         if let Some(groups) = self.catalogs.get_mut(&key) {
             groups.retain(|group| group.group_id != group_id);
         }
-        self.remove_memberships(service_id, project_key, group_id);
+        self.remove_memberships(service_id, project_key, group_id, service_wide);
         cx.notify();
     }
 
-    fn remove_memberships(&mut self, service_id: &str, project_key: &str, group_id: &str) {
+    fn remove_memberships(
+        &mut self,
+        service_id: &str,
+        project_key: &str,
+        group_id: &str,
+        service_wide: bool,
+    ) {
         let sources = self
             .connections
             .iter()
@@ -227,7 +280,9 @@ impl SessionGroups {
                 .get("gorynych/group")
                 .and_then(|value| value.as_object())
                 .is_some_and(|group| {
-                    group.get("projectKey").and_then(|value| value.as_str()) == Some(project_key)
+                    (service_wide
+                        || group.get("projectKey").and_then(|value| value.as_str())
+                            == Some(project_key))
                         && group.get("groupId").and_then(|value| value.as_str()) == Some(group_id)
                 })
         };
@@ -244,9 +299,64 @@ impl SessionGroups {
     }
 
     pub fn catalog(&self, service_id: &str, project_key: &str) -> Option<&[SessionGroup]> {
+        let service_wide = self
+            .list_for_service(service_id)
+            .is_some_and(|list| list.supports_service_groups());
         self.catalogs
-            .get(&(service_id.to_owned(), project_key.to_owned()))
+            .get(&CatalogKey::new(service_id, project_key, service_wide))
             .map(Vec::as_slice)
+    }
+
+    pub fn service_catalog(&self, service_id: &str) -> Option<&[SessionGroup]> {
+        self.catalogs
+            .get(&CatalogKey::Service(service_id.to_owned()))
+            .map(Vec::as_slice)
+    }
+
+    pub fn is_moving(&self, service_id: &str) -> bool {
+        self.moving.contains(service_id)
+    }
+
+    pub fn move_group(
+        &mut self,
+        service_id: &str,
+        group_id: &str,
+        direction: GroupMoveDirection,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        let Some(list) = self
+            .list_for_service(service_id)
+            .filter(|list| list.supports_service_groups())
+        else {
+            return Task::ready(Err(anyhow::anyhow!("service groups are unavailable")));
+        };
+        if !self.moving.insert(service_id.to_owned()) {
+            return Task::ready(Err(anyhow::anyhow!("a group move is already in progress")));
+        }
+        cx.notify();
+        let service_id = service_id.to_owned();
+        let task = list.move_group(group_id, direction, cx);
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let update = this.update(cx, |this, cx| {
+                this.moving.remove(&service_id);
+                this.refresh(list, String::new(), cx);
+                cx.notify();
+            });
+            if let Err(result) = sender.send(update.and(result)) {
+                match result {
+                    Ok(()) => log::debug!("Group move completed after its caller was dropped"),
+                    Err(error) => log::error!("Failed to move session group: {error:#}"),
+                }
+            }
+        })
+        .detach();
+        cx.foreground_executor().spawn(async move {
+            receiver
+                .await
+                .map_err(|error| anyhow::anyhow!("group move task failed: {error}"))?
+        })
     }
 
     pub fn lists_for_host(
@@ -272,10 +382,17 @@ impl SessionGroups {
         cx: &mut Context<Self>,
     ) {
         for list in self.lists_for_host(host) {
+            let project_key = if list.supports_service_groups() {
+                ""
+            } else {
+                project_key
+            };
             if list.service_id().is_some_and(|id| {
-                !self
-                    .catalogs
-                    .contains_key(&(id.to_owned(), project_key.to_owned()))
+                !self.catalogs.contains_key(&CatalogKey::new(
+                    id,
+                    project_key,
+                    list.supports_service_groups(),
+                ))
             }) {
                 self.refresh(list, project_key.to_owned(), cx);
             }
@@ -291,7 +408,12 @@ impl SessionGroups {
         let Some(service_id) = list.service_id().map(str::to_owned) else {
             return;
         };
-        let key = (service_id, project_key.clone());
+        let project_key = if list.supports_service_groups() {
+            String::new()
+        } else {
+            project_key
+        };
+        let key = CatalogKey::new(&service_id, &project_key, list.supports_service_groups());
         if !self.pending.insert(key.clone()) {
             self.dirty.insert(key);
             return;
@@ -302,17 +424,19 @@ impl SessionGroups {
             this.update(cx, |this, cx| {
                 this.pending.remove(&key);
                 if this.dirty.remove(&key) {
-                    let latest = this.list_for_service(&key.0).unwrap_or(list);
+                    let latest = this.list_for_service(key.service_id()).unwrap_or(list);
                     this.refresh(latest, project_key, cx);
                     return;
                 }
                 match result {
                     Ok(mut groups) => {
-                        groups.sort_by(|left, right| {
-                            left.name
-                                .cmp(&right.name)
-                                .then(left.group_id.cmp(&right.group_id))
-                        });
+                        if !list.supports_service_groups() {
+                            groups.sort_by(|left, right| {
+                                left.name
+                                    .cmp(&right.name)
+                                    .then(left.group_id.cmp(&right.group_id))
+                            });
+                        }
                         let removed = this
                             .catalogs
                             .get(&key)
@@ -327,7 +451,12 @@ impl SessionGroups {
                             })
                             .unwrap_or_default();
                         for group_id in removed {
-                            this.remove_memberships(&key.0, &key.1, &group_id);
+                            this.remove_memberships(
+                                key.service_id(),
+                                key.project_key(),
+                                &group_id,
+                                matches!(key, CatalogKey::Service(_)),
+                            );
                         }
                         this.catalogs.insert(key, groups);
                         cx.notify();
@@ -366,6 +495,120 @@ mod tests {
     use std::any::Any;
 
     struct TestList;
+
+    struct ServiceList {
+        service_id: &'static str,
+        moves: std::cell::Cell<usize>,
+    }
+
+    impl AgentSessionList for ServiceList {
+        fn list_sessions(
+            &self,
+            _: AgentSessionListRequest,
+            _: &mut App,
+        ) -> Task<Result<AgentSessionListResponse>> {
+            Task::ready(Ok(AgentSessionListResponse::new(Vec::new())))
+        }
+        fn supports_session_attributes(&self) -> bool {
+            true
+        }
+        fn supports_groups(&self) -> bool {
+            true
+        }
+        fn supports_service_groups(&self) -> bool {
+            true
+        }
+        fn service_id(&self) -> Option<&str> {
+            Some(self.service_id)
+        }
+        fn list_groups(&self, _: &str, _: &mut App) -> Task<Result<Vec<SessionGroup>>> {
+            let mut groups = vec![
+                SessionGroup {
+                    group_id: "z".into(),
+                    name: self.service_id.into(),
+                },
+                SessionGroup {
+                    group_id: "a".into(),
+                    name: "Alphabetically first".into(),
+                },
+            ];
+            if self.moves.get() > 0 {
+                groups.reverse();
+            }
+            Task::ready(Ok(groups))
+        }
+        fn move_group(&self, _: &str, _: GroupMoveDirection, _: &mut App) -> Task<Result<()>> {
+            self.moves.set(self.moves.get() + 1);
+            Task::ready(Ok(()))
+        }
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    #[gpui::test]
+    async fn test_service_catalog_order_is_shared_across_projects_and_move_is_single_flight(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.new(|_| SessionGroups::default());
+        let first = Rc::new(ServiceList {
+            service_id: "first",
+            moves: std::cell::Cell::new(0),
+        });
+        let second = Rc::new(ServiceList {
+            service_id: "second",
+            moves: std::cell::Cell::new(0),
+        });
+        let first_list: Rc<dyn AgentSessionList> = first.clone();
+        let second_list: Rc<dyn AgentSessionList> = second.clone();
+        store.update(cx, |store, cx| {
+            store.register(SessionSource::local(AgentId::new("first")), &first_list, cx);
+            store.register(
+                SessionSource::local(AgentId::new("second")),
+                &second_list,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            let first_project = store
+                .catalog("first", "project-one")
+                .expect("first catalog");
+            assert_eq!(
+                first_project,
+                store.catalog("first", "project-two").expect("same catalog")
+            );
+            assert_eq!(
+                first_project
+                    .iter()
+                    .map(|group| group.group_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["z", "a"]
+            );
+            assert_eq!(
+                store.service_catalog("second").expect("second catalog")[0].name,
+                "second"
+            );
+        });
+        let (first_move, duplicate_move) = store.update(cx, |store, cx| {
+            let first_move = store.move_group("first", "z", GroupMoveDirection::Down, cx);
+            let duplicate_move = store.move_group("first", "z", GroupMoveDirection::Down, cx);
+            assert!(store.is_moving("first"));
+            (first_move, duplicate_move)
+        });
+        assert!(duplicate_move.await.is_err());
+        first_move.await.expect("move");
+        cx.run_until_parked();
+        assert_eq!(first.moves.get(), 1);
+        assert!(!store.read_with(cx, |store, _| store.is_moving("first")));
+        store.read_with(cx, |store, _| {
+            assert_eq!(
+                store.service_catalog("first").expect("refreshed catalog")[0].group_id,
+                "a"
+            );
+        });
+    }
+
     impl AgentSessionList for TestList {
         fn list_sessions(
             &self,

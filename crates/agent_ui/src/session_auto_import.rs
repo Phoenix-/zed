@@ -1542,8 +1542,10 @@ async fn watch_session_list(
                 SessionListUpdate::Refresh => needs_listing = true,
                 SessionListUpdate::GroupsChanged { project_key } => {
                     cx.update(|cx| {
-                        if let Some(store) = SessionGroups::try_global(cx) {
-                            store.update(cx, |store, cx| store.refresh_project(&project_key, cx));
+                        if let (Some(store), Some(list)) =
+                            (SessionGroups::try_global(cx), session_list.upgrade())
+                        {
+                            store.update(cx, |store, cx| store.refresh(list, project_key, cx));
                         }
                     });
                 }

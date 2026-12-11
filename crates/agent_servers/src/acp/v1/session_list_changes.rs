@@ -113,6 +113,7 @@ impl AcpSessionList {
         self.supports_session_attributes =
             advertises(capabilities, None, "gorynych/sessionAttributes");
         self.supports_groups = advertises(capabilities, None, "gorynych/groups");
+        self.supports_service_groups = advertises(capabilities, None, "gorynych/serviceGroups");
         self.service_id = response_meta
             .and_then(|meta| meta.get("gorynych/serviceId"))
             .and_then(|value| value.as_str())
@@ -169,6 +170,34 @@ impl AcpSessionList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_group_requests_omit_project_and_accept_empty_change() {
+        assert_eq!(
+            serde_json::to_value(ListGroupsRequest { project_key: None }).expect("list"),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            serde_json::to_value(SetGroupRequest {
+                project_key: None,
+                group_id: "id".into(),
+                name: "Name".into()
+            })
+            .expect("set"),
+            serde_json::json!({"groupId": "id", "name": "Name"})
+        );
+        assert_eq!(
+            serde_json::to_value(MoveGroupRequest {
+                group_id: "id".into(),
+                direction: acp_thread::GroupMoveDirection::Down
+            })
+            .expect("move"),
+            serde_json::json!({"groupId": "id", "direction": "down"})
+        );
+        let changed: GroupsChangedNotification =
+            serde_json::from_value(serde_json::json!({})).expect("change");
+        assert!(changed.project_key.is_empty());
+    }
     use crate::acp::{ForegroundWork, drain_foreground_queue, v1::connect_client_future};
     use acp_thread::{AgentSessionList as _, SessionListUpdate};
     use agent_client_protocol::{Agent, Client, v1::ConnectionTo};
@@ -260,7 +289,7 @@ mod tests {
                     async move |request: ListGroupsRequest, responder, _cx| {
                         responder.respond(ListGroupsResponse {
                             groups: vec![acp_thread::SessionGroup {
-                                group_id: request.project_key,
+                                group_id: request.project_key.unwrap_or_default(),
                                 name: "Group".into(),
                             }],
                         })
@@ -550,6 +579,7 @@ mod tests {
 #[notification(method = "_gorynych/groups_changed")]
 #[serde(rename_all = "camelCase")]
 pub struct GroupsChangedNotification {
+    #[serde(default)]
     pub project_key: String,
 }
 
@@ -574,7 +604,8 @@ struct AttributesResponse {
 #[request(method = "_gorynych/groups/list", response = ListGroupsResponse)]
 #[serde(rename_all = "camelCase")]
 struct ListGroupsRequest {
-    project_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_key: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
 struct ListGroupsResponse {
@@ -584,7 +615,8 @@ struct ListGroupsResponse {
 #[request(method = "_gorynych/groups/set", response = SetGroupResponse)]
 #[serde(rename_all = "camelCase")]
 struct SetGroupRequest {
-    project_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_key: Option<String>,
     group_id: String,
     name: String,
 }
@@ -596,8 +628,17 @@ struct SetGroupResponse {
 #[request(method = "_gorynych/groups/delete", response = serde_json::Value)]
 #[serde(rename_all = "camelCase")]
 struct DeleteGroupRequest {
-    project_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_key: Option<String>,
     group_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_gorynych/groups/move", response = serde_json::Value)]
+#[serde(rename_all = "camelCase")]
+struct MoveGroupRequest {
+    group_id: String,
+    direction: acp_thread::GroupMoveDirection,
 }
 
 #[cfg(test)]
@@ -677,7 +718,7 @@ impl AcpSessionList {
         }
         let connection = self.connection.clone();
         let request = ListGroupsRequest {
-            project_key: project_key.to_owned(),
+            project_key: (!self.supports_service_groups).then(|| project_key.to_owned()),
         };
         cx.foreground_executor().spawn(async move {
             Ok(connection
@@ -698,7 +739,7 @@ impl AcpSessionList {
         }
         let connection = self.connection.clone();
         let request = SetGroupRequest {
-            project_key: project_key.to_owned(),
+            project_key: (!self.supports_service_groups).then(|| project_key.to_owned()),
             group_id: group.group_id,
             name: group.name,
         };
@@ -721,8 +762,31 @@ impl AcpSessionList {
         }
         let connection = self.connection.clone();
         let request = DeleteGroupRequest {
-            project_key: project_key.to_owned(),
+            project_key: (!self.supports_service_groups).then(|| project_key.to_owned()),
             group_id: group_id.to_owned(),
+        };
+        cx.foreground_executor().spawn(async move {
+            connection
+                .request(request)
+                .await
+                .map_err(crate::acp::map_acp_error)?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn send_move_group(
+        &self,
+        group_id: &str,
+        direction: acp_thread::GroupMoveDirection,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        if !self.supports_service_groups {
+            return Task::ready(Err(anyhow!("service groups not supported")));
+        }
+        let connection = self.connection.clone();
+        let request = MoveGroupRequest {
+            group_id: group_id.to_owned(),
+            direction,
         };
         cx.foreground_executor().spawn(async move {
             connection

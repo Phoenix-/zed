@@ -389,6 +389,7 @@ enum ListEntry {
         is_active: bool,
         has_threads: bool,
     },
+    #[allow(dead_code)]
     SessionGroupHeader {
         key: SessionGroupKey,
         name: SharedString,
@@ -1699,38 +1700,6 @@ impl Sidebar {
         .detach();
     }
 
-    fn move_session_to_group(
-        &mut self,
-        source: SessionSource,
-        session_id: acp::SessionId,
-        project_key: String,
-        group_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(store) = SessionGroups::try_global(cx) else {
-            return;
-        };
-        let Some(list) = store.read(cx).list_for_source(&source) else {
-            self.group_operation_error("The session service is disconnected.", cx);
-            return;
-        };
-        let value = group_id
-            .map(|group_id| serde_json::json!({"projectKey": project_key, "groupId": group_id}))
-            .unwrap_or(serde_json::Value::Null);
-        let patch = serde_json::Map::from_iter([("gorynych/group".into(), value)]);
-        let task = list.patch_session_attributes(&session_id, patch, cx);
-        cx.spawn(async move |this, cx| {
-            if let Err(error) = task.await {
-                log::error!("Failed to move session: {error:#}");
-                this.update(cx, |this, cx| {
-                    this.group_operation_error("Failed to move session.", cx)
-                })
-                .ok();
-            }
-        })
-        .detach();
-    }
-
     fn create_thread_in_session_group(
         &mut self,
         project: ProjectGroupKey,
@@ -1799,10 +1768,16 @@ impl Sidebar {
             self.group_operation_error("The session service is disconnected.", cx);
             return;
         };
-        let attributes = serde_json::Map::from_iter([(
-            "gorynych/group".into(),
-            serde_json::json!({"projectKey": key.project_key, "groupId": key.group_id}),
-        )]);
+        let service_wide = store
+            .read(cx)
+            .list_for_source(&source)
+            .is_some_and(|list| list.supports_service_groups());
+        let membership = if service_wide {
+            serde_json::json!({"groupId": key.group_id})
+        } else {
+            serde_json::json!({"projectKey": key.project_key, "groupId": key.group_id})
+        };
+        let attributes = serde_json::Map::from_iter([("gorynych/group".into(), membership)]);
         if let Some(multi_workspace) = self.multi_workspace.upgrade() {
             multi_workspace.update(cx, |multi_workspace, cx| {
                 multi_workspace.activate(workspace.clone(), None, window, cx)
@@ -1833,55 +1808,6 @@ impl Sidebar {
         });
     }
 
-    fn create_session_group(
-        &mut self,
-        project: ProjectGroupKey,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(store) = SessionGroups::try_global(cx) else {
-            return;
-        };
-        let mut lists = store.read(cx).lists_for_host(project.host());
-        lists.sort_by(|left, right| left.service_id().cmp(&right.service_id()));
-        let Some(list) = lists.into_iter().next() else {
-            return;
-        };
-        let Some(service_id) = list.service_id().map(str::to_owned) else {
-            return;
-        };
-        let key = SessionGroupKey {
-            service_id,
-            project_key: session_project_key(&project),
-            group_id: uuid::Uuid::new_v4().to_string(),
-        };
-        let task = list.set_group(
-            &key.project_key,
-            acp_thread::SessionGroup {
-                group_id: key.group_id.clone(),
-                name: "Unnamed Group".into(),
-            },
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(group) => {
-                    store.update(cx, |store, cx| {
-                        store.apply_group(&key.service_id, &key.project_key, group, cx);
-                        store.refresh(list, key.project_key.clone(), cx);
-                    });
-                    this.set_group_expanded(&project, true, cx);
-                    this.update_entries(cx);
-                    if let Some(index) = this.contents.entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key: current, .. } if current == &key)) {
-                        this.start_renaming_session_group(index, key, "Unnamed Group".into(), window, cx);
-                    }
-                }
-                Err(error) => { log::error!("Failed to create session group: {error:#}"); this.group_operation_error("Failed to create session group.", cx); }
-            }).ok();
-        }).detach();
-    }
-
     fn start_renaming_session_group(
         &mut self,
         index: usize,
@@ -1899,194 +1825,6 @@ impl Sidebar {
             editor.focus_handle(cx).focus(window, cx);
         });
         cx.notify();
-    }
-
-    fn session_group_layout(
-        project: &ProjectGroupKey,
-        project_key: &str,
-        threads: &[Arc<ThreadEntry>],
-        display_roots: &HashMap<ThreadId, Arc<ThreadEntry>>,
-        cx: &App,
-    ) -> (
-        Option<Vec<(SessionGroupKey, SharedString)>>,
-        HashMap<ThreadId, SessionGroupKey>,
-    ) {
-        let Some(store) = SessionGroups::try_global(cx) else {
-            return (None, HashMap::default());
-        };
-        let store = store.read(cx);
-        let lists = store.lists_for_host(project.host());
-        if lists.is_empty() {
-            return (None, HashMap::default());
-        }
-        let mut groups = Vec::new();
-        for list in lists {
-            let Some(service_id) = list.service_id() else {
-                continue;
-            };
-            if let Some(catalog) = store.catalog(service_id, project_key) {
-                groups.extend(catalog.iter().map(|group| {
-                    (
-                        SessionGroupKey {
-                            service_id: service_id.to_owned(),
-                            project_key: project_key.to_owned(),
-                            group_id: group.group_id.clone(),
-                        },
-                        SharedString::from(group.name.clone()),
-                    )
-                }));
-            }
-        }
-        groups.sort_by(|left, right| {
-            left.1
-                .cmp(&right.1)
-                .then(left.0.service_id.cmp(&right.0.service_id))
-                .then(left.0.group_id.cmp(&right.0.group_id))
-        });
-        let parent_store = ThreadParentStore::try_global(cx);
-        // Membership follows the full tree even when search hides an ancestor.
-        let mut memberships = HashMap::default();
-        for thread in threads {
-            let root_thread = display_roots
-                .get(&thread.metadata.thread_id)
-                .unwrap_or(thread);
-            let root_source = SessionSource::of_thread(&root_thread.metadata);
-            if root_thread
-                .metadata
-                .session_id
-                .as_ref()
-                .is_some_and(|session| {
-                    parent_store
-                        .as_ref()
-                        .and_then(|store| store.read(cx).parent_session_id(&root_source, session))
-                        .is_some()
-                })
-            {
-                continue;
-            }
-            let source = SessionSource::of_thread(&root_thread.metadata);
-            let membership = if let Some(session_id) = root_thread.metadata.session_id.as_ref() {
-                store.list_for_source(&source).and_then(|list| {
-                    Some((
-                        list.service_id()?.to_owned(),
-                        store.attributes(&source, session_id)?.clone(),
-                    ))
-                })
-            } else {
-                store.pending_draft(root_thread.metadata.thread_id)
-            };
-            let Some((service_id, attributes)) = membership else {
-                continue;
-            };
-            let Some(group) = attributes
-                .get("gorynych/group")
-                .and_then(|value| value.as_object())
-            else {
-                continue;
-            };
-            if group.get("projectKey").and_then(|value| value.as_str()) != Some(project_key) {
-                continue;
-            }
-            let Some(group_id) = group.get("groupId").and_then(|value| value.as_str()) else {
-                continue;
-            };
-            let key = SessionGroupKey {
-                service_id,
-                project_key: project_key.to_owned(),
-                group_id: group_id.to_owned(),
-            };
-            if groups.iter().any(|(known, _)| known == &key) {
-                memberships.insert(thread.metadata.thread_id, key);
-            }
-        }
-        (Some(groups), memberships)
-    }
-
-    fn partition_session_groups(
-        &self,
-        entries: &mut Vec<ListEntry>,
-        start: usize,
-        project_key: &str,
-        groups: &Option<Vec<(SessionGroupKey, SharedString)>>,
-        memberships: &HashMap<ThreadId, SessionGroupKey>,
-        all_threads: &[Arc<ThreadEntry>],
-        notified_threads: &HashSet<ThreadId>,
-        searching: bool,
-    ) {
-        let Some(groups) = groups else {
-            return;
-        };
-        let mut grouped: HashMap<SessionGroupKey, Vec<ListEntry>> = HashMap::default();
-        let mut ungrouped = Vec::new();
-        for entry in entries.split_off(start) {
-            let key = match &entry {
-                ListEntry::Thread(thread) => memberships.get(&thread.metadata.thread_id),
-                _ => None,
-            };
-            if let Some(key) = key {
-                grouped.entry(key.clone()).or_default().push(entry);
-            } else {
-                ungrouped.push(entry);
-            }
-        }
-        for (key, name) in groups {
-            let rows = grouped.remove(key).unwrap_or_default();
-            if searching && rows.is_empty() {
-                continue;
-            }
-            let group_threads = || {
-                all_threads
-                    .iter()
-                    .filter(|thread| memberships.get(&thread.metadata.thread_id) == Some(key))
-            };
-            let has_running =
-                group_threads().any(|thread| thread.status == AgentThreadStatus::Running);
-            let has_waiting = group_threads()
-                .any(|thread| thread.status == AgentThreadStatus::WaitingForConfirmation);
-            let has_notifications =
-                group_threads().any(|thread| notified_threads.contains(&thread.metadata.thread_id));
-            entries.push(ListEntry::SessionGroupHeader {
-                key: key.clone(),
-                name: name.clone(),
-                has_running,
-                has_waiting,
-                has_notifications,
-            });
-            if searching || !self.collapsed_session_groups.contains(key) {
-                entries.extend(rows);
-            }
-        }
-        if !searching || !ungrouped.is_empty() {
-            let group_threads = || {
-                all_threads
-                    .iter()
-                    .filter(|thread| !memberships.contains_key(&thread.metadata.thread_id))
-            };
-            let has_running =
-                group_threads().any(|thread| thread.status == AgentThreadStatus::Running);
-            let has_waiting = group_threads()
-                .any(|thread| thread.status == AgentThreadStatus::WaitingForConfirmation);
-            let has_notifications = group_threads()
-                .any(|thread| notified_threads.contains(&thread.metadata.thread_id))
-                || ungrouped.iter().any(
-                    |row| matches!(row, ListEntry::Terminal(terminal) if terminal.has_notification),
-                );
-            let key = SessionGroupKey {
-                service_id: String::new(),
-                project_key: project_key.to_owned(),
-                group_id: String::new(),
-            };
-            entries.push(ListEntry::SessionGroupHeader {
-                key: key.clone(),
-                name: "Ungrouped".into(),
-                has_running,
-                has_waiting,
-                has_notifications,
-            });
-            if searching || !self.collapsed_session_groups.contains(&key) {
-                entries.extend(ungrouped);
-            }
-        }
     }
 
     /// Rebuilds the sidebar contents from current workspace and thread state.
@@ -2268,7 +2006,6 @@ impl Sidebar {
         for group in &groups {
             let group_key = &group.key;
             let group_workspaces = &group.workspaces;
-            let session_project_key = session_project_key(group_key);
 
             let workspace_by_path_list: HashMap<PathList, &Entity<Workspace>> = group_workspaces
                 .iter()
@@ -2578,7 +2315,6 @@ impl Sidebar {
             group_rows.push(thread_tree::GroupRows {
                 key: group_key.clone(),
                 label,
-                session_project_key,
                 is_collapsed,
                 is_active,
                 threads,
@@ -2599,11 +2335,10 @@ impl Sidebar {
         );
         let display_origin_labels = placement.labels;
         let display_parents = placement.parents;
-        let display_roots = placement.roots;
+        let _display_roots = placement.roots;
         for group in group_rows {
             let group_key = &group.key;
             let label = group.label;
-            let session_project_key = group.session_project_key;
             let is_collapsed = group.is_collapsed;
             let is_active = group.is_active;
             let threads = group.threads;
@@ -2617,14 +2352,6 @@ impl Sidebar {
                 .count();
             let has_threads = !threads.is_empty() || !terminals.is_empty();
 
-            let (session_groups, memberships) = Self::session_group_layout(
-                group_key,
-                &session_project_key,
-                &threads,
-                &display_roots,
-                cx,
-            );
-            let group_status_threads = threads.clone();
             if !query.is_empty() {
                 let workspace_highlight_positions =
                     fuzzy_match_positions(&query, &label).unwrap_or_default();
@@ -2698,16 +2425,6 @@ impl Sidebar {
                     &display_parents,
                     cx,
                 );
-                self.partition_session_groups(
-                    &mut entries,
-                    group_start,
-                    &session_project_key,
-                    &session_groups,
-                    &memberships,
-                    &group_status_threads,
-                    &notified_threads,
-                    true,
-                );
             } else {
                 let has_terminal_notifications = terminals
                     .iter()
@@ -2748,16 +2465,6 @@ impl Sidebar {
                     &mut thread_tree,
                     &display_parents,
                     cx,
-                );
-                self.partition_session_groups(
-                    &mut entries,
-                    group_start,
-                    &session_project_key,
-                    &session_groups,
-                    &memberships,
-                    &group_status_threads,
-                    &notified_threads,
-                    false,
                 );
             }
         }
@@ -3958,28 +3665,11 @@ impl Sidebar {
                     .iter()
                     .map(|workspace| active_workspace.as_ref() == Some(workspace))
                     .collect();
-                let can_create_session_group = SessionGroups::try_global(cx).is_some_and(|store| {
-                    !store
-                        .read(cx)
-                        .lists_for_host(project_group_key.host())
-                        .is_empty()
-                });
 
                 let menu =
                     ContextMenu::build_persistent(window, cx, move |menu, _window, menu_cx| {
                         let menu = menu.end_slot_action(Box::new(menu::SecondaryConfirm));
                         let weak_menu = menu_cx.weak_entity();
-
-                        let menu = menu.when(can_create_session_group, |menu| {
-                            let this = this_for_menu.clone();
-                            let project = project_group_key.clone();
-                            menu.entry("Create Group", None, move |window, cx| {
-                                this.update(cx, |this, cx| {
-                                    this.create_session_group(project.clone(), window, cx)
-                                })
-                                .ok();
-                            })
-                        });
 
                         let menu = menu.when(show_multi_project_entries, |this| {
                             this.entry(
@@ -7724,39 +7414,6 @@ impl Sidebar {
         let is_zed_thread = thread.metadata.agent_id.as_ref() == ZED_AGENT_ID.as_ref();
         let can_open_as_markdown = thread.is_live || is_zed_thread;
         let folder_paths = thread.metadata.folder_paths().clone();
-        let source = SessionSource::of_thread(&thread.metadata);
-        let move_choices = (|| {
-            let parent_store = ThreadParentStore::try_global(cx)?;
-            if parent_store
-                .read(cx)
-                .parent_session_id(&source, &session_id)
-                .is_some()
-            {
-                return None;
-            }
-            let project =
-                self.contents.entries[..ix]
-                    .iter()
-                    .rev()
-                    .find_map(|entry| match entry {
-                        ListEntry::ProjectHeader { key, .. } => Some(key),
-                        _ => None,
-                    })?;
-            let project_key = session_project_key(project);
-            let store = SessionGroups::try_global(cx)?;
-            let store = store.read(cx);
-            let list = store.list_for_source(&source)?;
-            let service_id = list.service_id()?;
-            let catalog = store.catalog(service_id, &project_key)?;
-            Some((
-                project_key,
-                catalog
-                    .iter()
-                    .map(|group| (group.group_id.clone(), group.name.clone()))
-                    .collect::<Vec<_>>(),
-            ))
-        })();
-
         right_click_menu(context_menu_id)
             .trigger(move |_, _, _| thread_item)
             .menu({
@@ -7771,8 +7428,6 @@ impl Sidebar {
                     let markdown_title = markdown_title.clone();
                     let rename_title = rename_title.clone();
                     let folder_paths = folder_paths.clone();
-                    let move_choices = move_choices.clone();
-                    let source = source.clone();
                     ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
                         menu = menu.entry("Rename Title", None, {
                             let sidebar = sidebar.clone();
@@ -7791,39 +7446,6 @@ impl Sidebar {
                                     .ok();
                             }
                         });
-
-                        if let Some((project_key, groups)) = move_choices {
-                            let sidebar = sidebar.clone();
-                            let session_id = session_id.clone();
-                            menu = menu.submenu("Move to Group", move |mut submenu, _, _| {
-                                for (group_id, name) in
-                                    std::iter::once((None, "Ungrouped".to_string())).chain(
-                                        groups
-                                            .iter()
-                                            .map(|(id, name)| (Some(id.clone()), name.clone())),
-                                    )
-                                {
-                                    let sidebar = sidebar.clone();
-                                    let source = source.clone();
-                                    let session_id = session_id.clone();
-                                    let project_key = project_key.clone();
-                                    submenu = submenu.entry(name, None, move |_, cx| {
-                                        sidebar
-                                            .update(cx, |sidebar, cx| {
-                                                sidebar.move_session_to_group(
-                                                    source.clone(),
-                                                    session_id.clone(),
-                                                    project_key.clone(),
-                                                    group_id.clone(),
-                                                    cx,
-                                                )
-                                            })
-                                            .ok();
-                                    });
-                                }
-                                submenu
-                            });
-                        }
 
                         if is_zed_thread {
                             menu = menu.entry("Regenerate Thread Title", None, {
