@@ -9939,7 +9939,7 @@ impl ThreadView {
             let first_line = command_preview_text(&command_text);
             let selector = format!("command-preview-{group}");
             let preview = div()
-                .debug_selector(move || selector.clone())
+                .debug_selector(move || selector)
                 .min_w_0()
                 .overflow_hidden()
                 .px_1p5()
@@ -9977,7 +9977,7 @@ impl ThreadView {
 
         let selector = format!("command-full-{group}");
         let block = v_flex()
-            .debug_selector(move || selector.clone())
+            .debug_selector(move || selector)
             .group(group)
             .relative()
             .p_1p5()

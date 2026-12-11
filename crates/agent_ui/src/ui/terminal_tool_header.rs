@@ -213,7 +213,7 @@ impl RenderOnce for TerminalToolHeader {
             .when_some(on_toggle_expand, |header, handler| {
                 let selector = format!("terminal-command-disclosure-{id}");
                 header.child(
-                    div().debug_selector(move || selector.clone()).child(
+                    div().debug_selector(move || selector).child(
                         IconButton::new(
                             child_id("disclosure"),
                             if is_expanded {
