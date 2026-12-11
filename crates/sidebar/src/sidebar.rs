@@ -49,7 +49,7 @@ use platform_title_bar::{SidebarWindowControls, TitleBarSettings, apply_title_ba
 use project::project_settings::ProjectSettings;
 use project::{AgentId, AgentRegistryStore, Event as ProjectEvent, WorktreeId};
 use recent_projects::sidebar_recent_projects::SidebarRecentProjects;
-use remote::{RemoteConnectionOptions, remote_connection_persistence_key};
+use remote::RemoteConnectionOptions;
 use ui::utils::platform_title_bar_height;
 
 use serde::{Deserialize, Serialize};
@@ -115,6 +115,7 @@ gpui::actions!(
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum SerializedSidebarView {
     #[default]
+    Groups,
     ThreadList,
     #[serde(alias = "Archive")]
     History,
@@ -139,6 +140,8 @@ struct SerializedSidebar {
     width_set_by_user: bool,
     #[serde(default)]
     active_view: SerializedSidebarView,
+    #[serde(default)]
+    groups_view: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -391,10 +394,10 @@ enum ListEntry {
         is_active: bool,
         has_threads: bool,
     },
-    #[allow(dead_code)]
     SessionGroupHeader {
         key: SessionGroupKey,
         name: SharedString,
+        service_label: Option<SharedString>,
         has_running: bool,
         has_waiting: bool,
         has_notifications: bool,
@@ -407,19 +410,6 @@ enum ListEntry {
 struct SessionGroupKey {
     service_id: String,
     group_id: String,
-}
-
-fn session_project_key(key: &ProjectGroupKey) -> String {
-    let paths = key
-        .path_list()
-        .paths()
-        .iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    let host = key
-        .host()
-        .map(|host| remote_connection_persistence_key(host));
-    serde_json::json!({"host": host, "paths": paths}).to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1882,45 +1872,6 @@ impl Sidebar {
         .detach();
     }
 
-    #[allow(dead_code)]
-    fn create_thread_in_session_group(
-        &mut self,
-        project: ProjectGroupKey,
-        key: SessionGroupKey,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(workspace) = self.workspace_for_group(&project, cx) {
-            self.create_group_thread_in_workspace(workspace, project, key, window, cx);
-            return;
-        }
-        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
-            return;
-        };
-        let active = multi_workspace.read(cx).workspace().clone();
-        let task = multi_workspace.update(cx, |multi_workspace, cx| {
-            multi_workspace.find_or_create_workspace(
-                project.path_list().clone(),
-                project.host().cloned(),
-                Some(project.clone()),
-                |options, window, cx| connect_remote(active, options, window, cx),
-                None,
-                OpenMode::Activate,
-                None,
-                window,
-                cx,
-            )
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let workspace = task.await?;
-            this.update_in(cx, |this, window, cx| {
-                this.create_group_thread_in_workspace(workspace, project, key, window, cx)
-            })?;
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
-    }
-
     fn create_group_thread_in_workspace(
         &mut self,
         workspace: Entity<Workspace>,
@@ -1935,10 +1886,6 @@ impl Sidebar {
         let selected_source = workspace.read(cx).panel::<AgentPanel>(cx).map(|panel| {
             SessionSource::new(panel.read(cx).selected_agent(cx).id(), project.host())
         });
-        let service_wide = store
-            .read(cx)
-            .list_for_service(&key.service_id)
-            .is_some_and(|list| list.supports_service_groups());
         let source = selected_source
             .filter(|source| {
                 store
@@ -1946,27 +1893,25 @@ impl Sidebar {
                     .live_list_for_source(source)
                     .is_some_and(|list| {
                         list.service_id() == Some(key.service_id.as_str())
-                            && list.supports_service_groups() == service_wide
+                            && list.supports_service_groups()
                     })
             })
             .or_else(|| {
                 store
                     .read(cx)
                     .source_for_service(&key.service_id, project.host())
+                    .filter(|source| {
+                        store
+                            .read(cx)
+                            .live_list_for_source(source)
+                            .is_some_and(|list| list.supports_service_groups())
+                    })
             });
         let Some(source) = source else {
             self.group_operation_error("The session service is disconnected.", cx);
             return;
         };
-        let service_wide = store
-            .read(cx)
-            .live_list_for_source(&source)
-            .is_some_and(|list| list.supports_service_groups());
-        let membership = if service_wide {
-            serde_json::json!({"groupId": key.group_id})
-        } else {
-            serde_json::json!({"projectKey": session_project_key(&project), "groupId": key.group_id})
-        };
+        let membership = serde_json::json!({"groupId": key.group_id});
         let attributes = serde_json::Map::from_iter([("gorynych/group".into(), membership)]);
         if let Some(multi_workspace) = self.multi_workspace.upgrade() {
             multi_workspace.update(cx, |multi_workspace, cx| {
@@ -2515,6 +2460,7 @@ impl Sidebar {
         let placement = thread_tree::place_threads(
             &mut group_rows,
             &query,
+            matches!(self.view, SidebarView::Groups),
             &workspaces,
             &seen_thread_ids,
             &path_detail_map,
@@ -2526,14 +2472,35 @@ impl Sidebar {
         let mut display_origin_labels = placement.labels;
         let display_parents = placement.parents;
         let display_roots = placement.roots;
+        let all_group_threads = placement.all_threads;
         let mut session_group_threads = HashMap::default();
-        if matches!(self.view, SidebarView::Groups) && query.is_empty() {
+        if matches!(self.view, SidebarView::Groups) {
             let (catalogs, mut grouped) = thread_tree::partition_service_groups(
                 &mut group_rows,
                 &display_roots,
                 &mut display_origin_labels,
                 cx,
             );
+            let mut all_grouped: HashMap<(String, String), Vec<Arc<ThreadEntry>>> =
+                HashMap::default();
+            if let Some(store) = SessionGroups::try_global(cx) {
+                let store = store.read(cx);
+                for thread in all_group_threads {
+                    let root = display_roots
+                        .get(&thread.metadata.thread_id)
+                        .unwrap_or(&thread);
+                    let source = SessionSource::of_thread(&root.metadata);
+                    if let Some(membership) = store.service_group_for_thread(
+                        &source,
+                        root.metadata.session_id.as_ref(),
+                        root.metadata.thread_id,
+                    ) {
+                        all_grouped.entry(membership).or_default().push(thread);
+                    }
+                }
+            }
+            let show_service_labels = catalogs.len() > 1;
+            let service_labels = thread_tree::service_labels(&catalogs, &group_rows, cx);
             for (service_id, catalog) in catalogs {
                 for group in catalog {
                     let key = SessionGroupKey {
@@ -2543,10 +2510,24 @@ impl Sidebar {
                     let threads = grouped
                         .remove(&(key.service_id.clone(), key.group_id.clone()))
                         .unwrap_or_default();
-                    session_group_threads.insert(key.clone(), threads.clone());
+                    if !query.is_empty() && threads.is_empty() {
+                        continue;
+                    }
+                    session_group_threads.insert(
+                        key.clone(),
+                        all_grouped
+                            .remove(&(key.service_id.clone(), key.group_id.clone()))
+                            .unwrap_or_default(),
+                    );
                     entries.push(ListEntry::SessionGroupHeader {
                         key: key.clone(),
                         name: group.name.into(),
+                        service_label: show_service_labels.then(|| {
+                            service_labels
+                                .get(&service_id)
+                                .cloned()
+                                .unwrap_or_else(|| service_id.clone().into())
+                        }),
                         has_running: threads
                             .iter()
                             .any(|thread| thread.status == AgentThreadStatus::Running),
@@ -2557,7 +2538,7 @@ impl Sidebar {
                             .iter()
                             .any(|thread| notified_threads.contains(&thread.metadata.thread_id)),
                     });
-                    if !self.collapsed_session_groups.contains(&key) {
+                    if !query.is_empty() || !self.collapsed_session_groups.contains(&key) {
                         let start = entries.len();
                         Self::push_entries_by_display_time(
                             &mut entries,
@@ -2566,10 +2547,16 @@ impl Sidebar {
                             &mut current_session_ids,
                             &mut current_thread_ids,
                         );
+                        let expanded_threads = HashSet::new();
+                        let collapsed_threads = if query.is_empty() {
+                            &self.collapsed_thread_trees
+                        } else {
+                            &expanded_threads
+                        };
                         thread_tree::nest_group_rows(
                             &mut entries,
                             start,
-                            &self.collapsed_thread_trees,
+                            collapsed_threads,
                             &mut thread_tree,
                             &display_parents,
                             cx,
@@ -2626,7 +2613,9 @@ impl Sidebar {
                     }
                 }
 
-                if matched_threads.is_empty() && matched_terminals.is_empty() && !workspace_matched
+                if matched_threads.is_empty()
+                    && matched_terminals.is_empty()
+                    && (!workspace_matched || matches!(self.view, SidebarView::Groups))
                 {
                     continue;
                 }
@@ -2712,6 +2701,16 @@ impl Sidebar {
             }
         }
 
+        if matches!(self.view, SidebarView::Groups)
+            && !query.is_empty()
+            && project_header_indices.is_empty()
+            && let Some(index) = entries
+                .iter()
+                .position(|entry| matches!(entry, ListEntry::ProjectsSection))
+        {
+            entries.remove(index);
+        }
+
         notified_threads.retain(|id| current_thread_ids.contains(id));
 
         self.thread_last_accessed
@@ -2758,20 +2757,6 @@ impl Sidebar {
         };
         if !multi_workspace.read(cx).multi_workspace_enabled(cx) {
             return;
-        }
-
-        let project_keys = multi_workspace
-            .read(cx)
-            .project_groups(cx)
-            .into_iter()
-            .map(|group| group.key)
-            .collect::<Vec<_>>();
-        if let Some(store) = SessionGroups::try_global(cx) {
-            store.update(cx, |store, cx| {
-                for key in project_keys {
-                    store.ensure_project(key.host(), &session_project_key(&key), cx);
-                }
-            });
         }
 
         self.move_saved_entries_of_open_checkouts(&multi_workspace, cx);
@@ -3034,6 +3019,7 @@ impl Sidebar {
             ListEntry::SessionGroupHeader {
                 key,
                 name,
+                service_label,
                 has_running,
                 has_waiting,
                 has_notifications,
@@ -3155,7 +3141,11 @@ impl Sidebar {
                             .min_w_0()
                             .flex_1()
                             .justify_center()
-                            .child(group_label),
+                            .child(group_label)
+                            .when_some(service_label.clone(), |row, label| {
+                                row.gap_1()
+                                    .child(Label::new(label).color(Color::Muted).truncate())
+                            }),
                     )
                     .child(
                         h_flex()
@@ -8771,6 +8761,7 @@ impl Sidebar {
                                 SidebarView::Groups
                             };
                             this.update_entries(cx);
+                            this.serialize(cx);
                             cx.notify();
                         })),
                 )
@@ -9202,9 +9193,11 @@ impl WorkspaceSidebar for Sidebar {
             width: self.width_set_by_user.then(|| f32::from(self.width)),
             width_set_by_user: self.width_set_by_user,
             active_view: match self.view {
-                SidebarView::ThreadList | SidebarView::Groups => SerializedSidebarView::ThreadList,
+                SidebarView::ThreadList => SerializedSidebarView::ThreadList,
+                SidebarView::Groups => SerializedSidebarView::Groups,
                 SidebarView::Archive(_) => SerializedSidebarView::History,
             },
+            groups_view: Some(self.list_view_groups),
         };
         serde_json::to_string(&serialized).ok()
     }
@@ -9224,10 +9217,19 @@ impl WorkspaceSidebar for Sidebar {
                 self.width = px(width).clamp(THREADS_LIST_MIN_WIDTH, THREADS_LIST_MAX_WIDTH);
                 self.width_set_by_user = true;
             }
+            self.list_view_groups = match serialized.active_view {
+                SerializedSidebarView::Groups => true,
+                SerializedSidebarView::ThreadList => false,
+                SerializedSidebarView::History => serialized.groups_view.unwrap_or(true),
+            };
+            self.view = if self.list_view_groups {
+                SidebarView::Groups
+            } else {
+                SidebarView::ThreadList
+            };
+            self.schedule_update_entries(false, cx);
             if serialized.active_view == SerializedSidebarView::History {
-                cx.defer_in(window, |this, window, cx| {
-                    this.show_archive(window, cx);
-                });
+                cx.defer_in(window, |this, window, cx| this.show_archive(window, cx));
             }
         }
         cx.notify();

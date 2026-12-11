@@ -263,11 +263,52 @@ pub(crate) struct DisplayRows {
     pub labels: HashMap<ThreadId, SharedString>,
     pub parents: HashMap<ThreadId, acp::SessionId>,
     pub roots: HashMap<ThreadId, Arc<ThreadEntry>>,
+    pub all_threads: Vec<Arc<ThreadEntry>>,
 }
 
 type ServiceGroupMembership = (String, String);
 type ServiceCatalogs = Vec<(String, Vec<acp_thread::SessionGroup>)>;
 type ServiceGroupThreads = HashMap<ServiceGroupMembership, Vec<Arc<ThreadEntry>>>;
+
+pub(crate) fn service_labels(
+    catalogs: &ServiceCatalogs,
+    projects: &[GroupRows],
+    cx: &App,
+) -> HashMap<String, SharedString> {
+    let Some(store) = agent_ui::session_groups::SessionGroups::try_global(cx) else {
+        return HashMap::new();
+    };
+    let store = store.read(cx);
+    let mut labels = HashMap::new();
+    for (service_id, _) in catalogs {
+        let label = if store.source_for_service(service_id, None).is_some() {
+            "Local".to_string()
+        } else {
+            projects
+                .iter()
+                .filter_map(|project| project.key.host())
+                .find(|host| store.source_for_service(service_id, Some(host)).is_some())
+                .map(|host| host.display_name())
+                .unwrap_or_else(|| service_id.clone())
+        };
+        labels.insert(service_id.clone(), label);
+    }
+    let mut counts = HashMap::<String, usize>::new();
+    for label in labels.values() {
+        *counts.entry(label.clone()).or_default() += 1;
+    }
+    labels
+        .into_iter()
+        .map(|(id, label)| {
+            let label = if counts.get(&label).copied().unwrap_or_default() > 1 {
+                format!("{label} ({id})")
+            } else {
+                label
+            };
+            (id, label.into())
+        })
+        .collect()
+}
 
 pub(crate) fn partition_service_groups(
     projects: &mut [GroupRows],
@@ -312,6 +353,7 @@ pub(crate) fn partition_service_groups(
 pub(crate) fn place_threads(
     group_rows: &mut Vec<GroupRows>,
     query: &str,
+    include_matching_ancestors: bool,
     workspaces: &[Entity<Workspace>],
     seen_thread_ids: &HashSet<ThreadId>,
     path_detail_map: &HashMap<PathBuf, usize>,
@@ -449,6 +491,21 @@ pub(crate) fn place_threads(
         }
     }
     let nodes = nodes_for_threads(&all_threads, cx);
+    if include_matching_ancestors && !query.is_empty() {
+        let parents = resolved_parents(&nodes);
+        for index in 0..nodes.len() {
+            if visibility[index] {
+                let mut parent = parents[index];
+                while let Some(ancestor) = parent {
+                    if visibility[ancestor] {
+                        break;
+                    }
+                    visibility[ancestor] = true;
+                    parent = parents[ancestor];
+                }
+            }
+        }
+    }
     let root_indices = root_indices(&nodes);
     let roots = all_threads
         .iter()
@@ -461,6 +518,7 @@ pub(crate) fn place_threads(
         })
         .collect();
     let placements = display_placements(&nodes, &visibility, &source_groups);
+    let all_group_threads = all_threads.clone();
     for group in group_rows.iter_mut() {
         group.threads.clear();
     }
@@ -492,6 +550,7 @@ pub(crate) fn place_threads(
         labels: display_origin_labels,
         parents: display_parents,
         roots,
+        all_threads: all_group_threads,
     }
 }
 pub(crate) fn arrange(nodes: &[TreeNode]) -> Vec<TreePlacement> {

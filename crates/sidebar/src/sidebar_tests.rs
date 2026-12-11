@@ -2059,6 +2059,28 @@ async fn test_only_a_user_chosen_width_is_persisted(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_groups_view_serialization(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.restore_serialized_state("{}", window, cx);
+        assert!(matches!(sidebar.view, SidebarView::Groups));
+        let groups = sidebar.serialized_state(cx).expect("groups state");
+        sidebar.view = SidebarView::ThreadList;
+        sidebar.list_view_groups = false;
+        let native = sidebar.serialized_state(cx).expect("native state");
+        sidebar.restore_serialized_state(&groups, window, cx);
+        assert!(matches!(sidebar.view, SidebarView::Groups));
+        sidebar.restore_serialized_state(&native, window, cx);
+        assert!(matches!(sidebar.view, SidebarView::ThreadList));
+        sidebar.restore_serialized_state(r#"{"active_view":"ThreadList"}"#, window, cx);
+        assert!(matches!(sidebar.view, SidebarView::ThreadList));
+    });
+}
+
+#[gpui::test]
 async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppContext) {
     // A regression test to ensure that restoring a serialized archive view does not panic.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
@@ -2073,6 +2095,7 @@ async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppCon
         width: Some(400.0),
         width_set_by_user: true,
         active_view: SerializedSidebarView::History,
+        groups_view: None,
     })
     .expect("serialization should succeed");
 
@@ -18252,31 +18275,19 @@ async fn test_search_skips_hidden_intermediate_parent_in_native_view(cx: &mut Te
     set_thread_parent("c", "b", cx);
     set_thread_parent("d", "b", cx);
 
-    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(SessionGroupTestList::default());
+    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(ServiceGroupTestList::default());
     let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
-    let key = project_a.read_with(cx, |project, cx| {
-        session_project_key(&project.project_group_key(cx))
-    });
     cx.update(|_, cx| {
         SessionGroups::try_global(cx)
             .expect("groups")
             .update(cx, |store, cx| {
                 store.register(source.clone(), &list, cx);
-                store.apply_group(
-                    "test-service",
-                    &key,
-                    acp_thread::SessionGroup {
-                        group_id: "root-group".into(),
-                        name: "Root Group".into(),
-                    },
-                    cx,
-                );
                 store.set_attributes(
                     &source,
                     acp::SessionId::new("a"),
                     serde_json::Map::from_iter([(
                         "gorynych/group".into(),
-                        serde_json::json!({"projectKey":key,"groupId":"root-group"}),
+                        serde_json::json!({"groupId":"z"}),
                     )]),
                     cx,
                 );
@@ -18489,42 +18500,20 @@ async fn test_cross_project_children_keep_their_workspace(cx: &mut TestAppContex
     cx.run_until_parked();
 
     cx.update(|_, cx| agent_ui::session_groups::init(cx));
-    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(SessionGroupTestList::default());
+    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(ServiceGroupTestList::default());
     let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
-    let parent_key = parent_project.read_with(cx, |project, cx| {
-        session_project_key(&project.project_group_key(cx))
-    });
-    let child_key = child_project.read_with(cx, |project, cx| {
-        session_project_key(&project.project_group_key(cx))
-    });
     cx.update(|_, cx| {
         SessionGroups::try_global(cx)
             .expect("groups")
             .update(cx, |store, cx| {
                 store.register(source.clone(), &list, cx);
-                for (project_key, group_id) in
-                    [(&parent_key, "parent-group"), (&child_key, "child-group")]
-                {
-                    store.apply_group(
-                        "test-service",
-                        project_key,
-                        acp_thread::SessionGroup {
-                            group_id: group_id.into(),
-                            name: group_id.into(),
-                        },
-                        cx,
-                    );
-                }
-                for (session, project_key, group_id) in [
-                    ("parent", &parent_key, "parent-group"),
-                    ("child", &child_key, "child-group"),
-                ] {
+                for (session, group_id) in [("parent", "z"), ("child", "a")] {
                     store.set_attributes(
                         &source,
                         acp::SessionId::new(session),
                         serde_json::Map::from_iter([(
                             "gorynych/group".into(),
-                            serde_json::json!({"projectKey":project_key,"groupId":group_id}),
+                            serde_json::json!({"groupId":group_id}),
                         )]),
                         cx,
                     );
@@ -19575,12 +19564,8 @@ async fn test_collapsed_project_counts_imported_session_activity(cx: &mut TestAp
     );
 }
 
-#[derive(Default)]
-struct SessionGroupTestList {
-    groups: std::cell::RefCell<Vec<acp_thread::SessionGroup>>,
-}
-
 struct ServiceGroupTestList {
+    service_id: &'static str,
     groups: std::cell::RefCell<Vec<acp_thread::SessionGroup>>,
     calls: std::cell::RefCell<Vec<String>>,
 }
@@ -19588,6 +19573,7 @@ struct ServiceGroupTestList {
 impl Default for ServiceGroupTestList {
     fn default() -> Self {
         Self {
+            service_id: "test-service",
             groups: std::cell::RefCell::new(vec![
                 acp_thread::SessionGroup {
                     group_id: "z".into(),
@@ -19621,7 +19607,7 @@ impl acp_thread::AgentSessionList for ServiceGroupTestList {
         true
     }
     fn service_id(&self) -> Option<&str> {
-        Some("test-service")
+        Some(self.service_id)
     }
     fn list_groups(
         &self,
@@ -19737,6 +19723,43 @@ async fn test_groups_view_places_trees_before_projects(cx: &mut TestAppContext) 
         service_id: "test-service".into(),
         group_id: "a".into(),
     };
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.collapsed_session_groups.insert(first_group.clone());
+        sidebar.collapsed_thread_trees.insert(root);
+        sidebar.update_entries(cx);
+    });
+    type_in_search(&sidebar, "Child", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        let entries = &sidebar.contents.entries;
+        assert!(entries.iter().any(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, service_label: None, .. } if key == &first_group)));
+        assert!(!entries.iter().any(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key == &empty_group)));
+        let root_index = entries.iter().position(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == root)).expect("root ancestor");
+        assert!(matches!(entries.get(root_index + 1), Some(ListEntry::Thread(thread)) if thread.metadata.thread_id == child));
+        assert_eq!(sidebar.contents.thread_tree.get(&child).expect("child").depth, 1);
+    });
+    type_in_search(&sidebar, "Plain", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(
+            !sidebar
+                .contents
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, ListEntry::SessionGroupHeader { .. }))
+        );
+        assert!(sidebar.contents.entries.iter().any(
+            |entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == plain)
+        ));
+    });
+    type_in_search(&sidebar, "no-such-session", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.entries.is_empty())
+    });
+    type_in_search(&sidebar, "", cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.collapsed_session_groups.remove(&first_group);
+        sidebar.collapsed_thread_trees.remove(&root);
+        sidebar.update_entries(cx);
+    });
     sidebar.read_with(cx, |sidebar, cx| {
         assert_eq!(
             sidebar.session_group_move_availability(&first_group, cx),
@@ -19861,44 +19884,46 @@ async fn test_groups_view_places_trees_before_projects(cx: &mut TestAppContext) 
         concrete_list.calls.borrow().as_slice(),
         ["move:z", "rename::z", "delete::z"]
     );
-}
-
-impl acp_thread::AgentSessionList for SessionGroupTestList {
-    fn list_sessions(
-        &self,
-        _: acp_thread::AgentSessionListRequest,
-        _: &mut App,
-    ) -> Task<anyhow::Result<acp_thread::AgentSessionListResponse>> {
-        Task::ready(Ok(acp_thread::AgentSessionListResponse::new(Vec::new())))
-    }
-    fn supports_session_attributes(&self) -> bool {
-        true
-    }
-    fn supports_groups(&self) -> bool {
-        true
-    }
-    fn service_id(&self) -> Option<&str> {
-        Some("test-service")
-    }
-    fn list_groups(
-        &self,
-        _: &str,
-        _: &mut App,
-    ) -> Task<anyhow::Result<Vec<acp_thread::SessionGroup>>> {
-        Task::ready(Ok(self.groups.borrow().clone()))
-    }
-    fn set_group(
-        &self,
-        _: &str,
-        group: acp_thread::SessionGroup,
-        _: &mut App,
-    ) -> Task<anyhow::Result<acp_thread::SessionGroup>> {
-        self.groups.borrow_mut().push(group.clone());
-        Task::ready(Ok(group))
-    }
-    fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
-        self
-    }
+    let other_list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(ServiceGroupTestList {
+        service_id: "other-service",
+        ..Default::default()
+    });
+    cx.update(|_, cx| {
+        SessionGroups::try_global(cx)
+            .expect("groups")
+            .update(cx, |store, cx| {
+                store.register(
+                    SessionSource::local(AgentId::new("other-agent")),
+                    &other_list,
+                    cx,
+                );
+            })
+    });
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, _| {
+        let labels = sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::SessionGroupHeader {
+                    key, service_label, ..
+                } => Some((key.service_id.as_str(), service_label.as_deref())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            labels
+                .iter()
+                .any(|(id, label)| *id == "test-service" && *label == Some("Local (test-service)"))
+        );
+        assert!(
+            labels.iter().any(
+                |(id, label)| *id == "other-service" && *label == Some("Local (other-service)")
+            )
+        );
+    });
 }
 
 #[derive(Clone)]
@@ -19945,7 +19970,7 @@ impl acp_thread::AgentConnection for GroupDraftTestConnection {
         Rc::new(self.inner.clone()).new_session(project, work_dirs, cx)
     }
     fn session_list(&self, _: &mut App) -> Option<Rc<dyn acp_thread::AgentSessionList>> {
-        Some(Rc::new(SessionGroupTestList::default()))
+        Some(Rc::new(ServiceGroupTestList::default()))
     }
     fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
         self
@@ -19970,49 +19995,6 @@ async fn test_group_plus_creates_root_with_initial_attributes_and_shows_empty_dr
         initial_attributes: initial_attributes.clone(),
     };
     open_thread_with_custom_connection(&panel, connection, cx);
-    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(SessionGroupTestList::default());
-    let project_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
-    let key = SessionGroupKey {
-        service_id: "test-service".into(),
-        group_id: "target".into(),
-    };
-    cx.update(|_, cx| {
-        SessionGroups::try_global(cx)
-            .expect("groups")
-            .update(cx, |store, cx| {
-                store.register(SessionSource::local(AgentId::new("group-agent")), &list, cx);
-                store.apply_group(
-                    &key.service_id,
-                    &session_project_key(&project_key),
-                    acp_thread::SessionGroup {
-                        group_id: key.group_id.clone(),
-                        name: "Target".into(),
-                    },
-                    cx,
-                );
-            });
-    });
-    sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_thread_in_session_group(project_key.clone(), key.clone(), window, cx)
-    });
-    cx.run_until_parked();
-    let calls = initial_attributes.lock().expect("attributes lock");
-    assert_eq!(calls.len(), 1);
-    assert_eq!(
-        calls[0].get("gorynych/group"),
-        Some(
-            &serde_json::json!({"projectKey":session_project_key(&project_key),"groupId":key.group_id})
-        )
-    );
-    drop(calls);
-    let thread_id = panel.read_with(cx, |panel, cx| {
-        panel.active_thread_id(cx).expect("active draft")
-    });
-    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
-    sidebar.read_with(cx, |sidebar, _| {
-        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id)));
-        assert!(!sidebar.contents.entries.iter().any(|entry| matches!(entry, ListEntry::SessionGroupHeader { .. })));
-    });
     let service_list: Rc<dyn acp_thread::AgentSessionList> =
         Rc::new(ServiceGroupTestList::default());
     cx.update(|_, cx| {
@@ -20036,9 +20018,9 @@ async fn test_group_plus_creates_root_with_initial_attributes_and_shows_empty_dr
     });
     cx.run_until_parked();
     let calls = initial_attributes.lock().expect("attributes lock");
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 1);
     assert_eq!(
-        calls[1].get("gorynych/group"),
+        calls[0].get("gorynych/group"),
         Some(&serde_json::json!({"groupId":"a"}))
     );
 }
