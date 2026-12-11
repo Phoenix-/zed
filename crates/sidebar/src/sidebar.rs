@@ -2,7 +2,7 @@ mod open_elsewhere;
 mod thread_switcher;
 mod thread_tree;
 
-use acp_thread::{ForegroundActivity, ThreadStatus};
+use acp_thread::{ForegroundActivity, GroupMoveDirection, ThreadStatus};
 use action_log::DiffStats;
 use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
@@ -538,6 +538,7 @@ struct SidebarContents {
     has_open_projects: bool,
     thread_tree: HashMap<ThreadId, thread_tree::ThreadTreeRow>,
     display_origin_labels: HashMap<ThreadId, SharedString>,
+    session_group_threads: HashMap<SessionGroupKey, Vec<Arc<ThreadEntry>>>,
 }
 
 /// Identity-and-layout key for a [`ListEntry`] used to preserve measured list items
@@ -1651,11 +1652,179 @@ impl Sidebar {
         }
     }
 
+    fn session_group_move_availability(&self, key: &SessionGroupKey, cx: &App) -> (bool, bool) {
+        let Some(store) = SessionGroups::try_global(cx) else {
+            return (false, false);
+        };
+        let store = store.read(cx);
+        if store.is_moving(&key.service_id)
+            || !store
+                .list_for_service(&key.service_id)
+                .is_some_and(|list| list.supports_service_groups())
+        {
+            return (false, false);
+        }
+        let Some(groups) = store.service_catalog(&key.service_id) else {
+            return (false, false);
+        };
+        let Some(index) = groups
+            .iter()
+            .position(|group| group.group_id == key.group_id)
+        else {
+            return (false, false);
+        };
+        (index > 0, index + 1 < groups.len())
+    }
+
+    fn move_session_group(
+        &mut self,
+        key: SessionGroupKey,
+        direction: GroupMoveDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let (up, down) = self.session_group_move_availability(&key, cx);
+        if !match direction {
+            GroupMoveDirection::Up => up,
+            GroupMoveDirection::Down => down,
+        } {
+            return;
+        }
+        let Some(store) = SessionGroups::try_global(cx) else {
+            return;
+        };
+        let task = store.update(cx, |store, cx| {
+            store.move_group(&key.service_id, &key.group_id, direction, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                log::error!("Failed to move session group: {error:#}");
+                this.update(cx, |this, cx| {
+                    this.group_operation_error("Failed to move session group.", cx)
+                })
+                .log_err();
+            }
+        })
+        .detach();
+    }
+
+    fn session_group_context_menu(
+        sidebar: WeakEntity<Self>,
+        key: SessionGroupKey,
+        name: SharedString,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<ContextMenu> {
+        let (can_move_up, can_move_down) = sidebar
+            .upgrade()
+            .map(|sidebar| sidebar.read(cx).session_group_move_availability(&key, cx))
+            .unwrap_or_default();
+        ContextMenu::build(window, cx, move |menu, _, _| {
+            let up_key = key.clone();
+            let down_key = key.clone();
+            let rename_key = key.clone();
+            let delete_key = key.clone();
+            let up_sidebar = sidebar.clone();
+            let down_sidebar = sidebar.clone();
+            let rename_sidebar = sidebar.clone();
+            menu.item(ContextMenuEntry::new("Move Up").disabled(!can_move_up).handler(move |_, cx| {
+                up_sidebar.update(cx, |sidebar, cx| sidebar.move_session_group(up_key.clone(), GroupMoveDirection::Up, cx)).log_err();
+            }))
+            .item(ContextMenuEntry::new("Move Down").disabled(!can_move_down).handler(move |_, cx| {
+                down_sidebar.update(cx, |sidebar, cx| sidebar.move_session_group(down_key.clone(), GroupMoveDirection::Down, cx)).log_err();
+            }))
+            .separator()
+            .entry("Rename Group", None, move |window, cx| {
+                rename_sidebar.update(cx, |sidebar, cx| {
+                    if let Some(index) = sidebar.contents.entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key, .. } if key == &rename_key)) {
+                        sidebar.start_renaming_session_group(index, rename_key.clone(), name.clone(), window, cx);
+                    }
+                }).log_err();
+            })
+            .entry("Delete Group", None, move |_, cx| {
+                sidebar.update(cx, |sidebar, cx| sidebar.delete_session_group(delete_key.clone(), cx)).log_err();
+            })
+        })
+    }
+
+    fn workspace_for_session_group(
+        &self,
+        key: &SessionGroupKey,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        let multi_workspace = self.multi_workspace.upgrade()?;
+        let multi_workspace = multi_workspace.read(cx);
+        let recent = self
+            .contents
+            .session_group_threads
+            .get(key)
+            .and_then(|threads| {
+                threads.iter().max_by_key(|thread| {
+                    self.thread_last_accessed
+                        .get(&thread.metadata.thread_id)
+                        .copied()
+                        .or(thread.metadata.interacted_at)
+                        .unwrap_or(thread.metadata.updated_at)
+                })
+            });
+        recent
+            .and_then(|thread| match &thread.workspace {
+                ThreadEntryWorkspace::Open(workspace)
+                    if multi_workspace.workspaces().any(|open| open == workspace) =>
+                {
+                    Some(workspace.clone())
+                }
+                ThreadEntryWorkspace::Closed {
+                    project_group_key, ..
+                } => multi_workspace
+                    .workspace_for_paths(
+                        project_group_key.path_list(),
+                        project_group_key.host(),
+                        cx,
+                    )
+                    .or_else(|| {
+                        multi_workspace
+                            .workspaces()
+                            .find(|workspace| {
+                                workspace.read(cx).project_group_key(cx) == *project_group_key
+                            })
+                            .cloned()
+                    }),
+                _ => None,
+            })
+            .or_else(|| Some(multi_workspace.workspace().clone()))
+    }
+
+    fn new_thread_in_session_group(
+        &mut self,
+        key: SessionGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !SessionGroups::try_global(cx).is_some_and(|store| {
+            store
+                .read(cx)
+                .list_for_service(&key.service_id)
+                .is_some_and(|list| list.supports_service_groups())
+        }) {
+            self.group_operation_error("The session service is disconnected.", cx);
+            return;
+        }
+        let Some(workspace) = self.workspace_for_session_group(&key, cx) else {
+            return;
+        };
+        let project = workspace.read(cx).project_group_key(cx);
+        self.create_group_thread_in_workspace(workspace, project, key, window, cx);
+    }
+
     fn save_session_group(&mut self, key: SessionGroupKey, name: String, cx: &mut Context<Self>) {
         let Some(store) = SessionGroups::try_global(cx) else {
             return;
         };
-        let Some(list) = store.read(cx).list_for_service(&key.service_id) else {
+        let Some(list) = store
+            .read(cx)
+            .list_for_service(&key.service_id)
+            .filter(|list| list.supports_service_groups())
+        else {
             self.group_operation_error("The session service is disconnected.", cx);
             return;
         };
@@ -1679,7 +1848,7 @@ impl Sidebar {
                     this.group_operation_error("Failed to rename session group.", cx);
                 }
             })
-            .ok();
+            .log_err();
         })
         .detach();
     }
@@ -1688,7 +1857,11 @@ impl Sidebar {
         let Some(store) = SessionGroups::try_global(cx) else {
             return;
         };
-        let Some(list) = store.read(cx).list_for_service(&key.service_id) else {
+        let Some(list) = store
+            .read(cx)
+            .list_for_service(&key.service_id)
+            .filter(|list| list.supports_service_groups())
+        else {
             self.group_operation_error("The session service is disconnected.", cx);
             return;
         };
@@ -1704,11 +1877,12 @@ impl Sidebar {
                     this.group_operation_error("Failed to delete session group.", cx);
                 }
             })
-            .ok();
+            .log_err();
         })
         .detach();
     }
 
+    #[allow(dead_code)]
     fn create_thread_in_session_group(
         &mut self,
         project: ProjectGroupKey,
@@ -2352,6 +2526,7 @@ impl Sidebar {
         let mut display_origin_labels = placement.labels;
         let display_parents = placement.parents;
         let display_roots = placement.roots;
+        let mut session_group_threads = HashMap::default();
         if matches!(self.view, SidebarView::Groups) && query.is_empty() {
             let (catalogs, mut grouped) = thread_tree::partition_service_groups(
                 &mut group_rows,
@@ -2368,6 +2543,7 @@ impl Sidebar {
                     let threads = grouped
                         .remove(&(key.service_id.clone(), key.group_id.clone()))
                         .unwrap_or_default();
+                    session_group_threads.insert(key.clone(), threads.clone());
                     entries.push(ListEntry::SessionGroupHeader {
                         key: key.clone(),
                         name: group.name.into(),
@@ -2553,6 +2729,7 @@ impl Sidebar {
             has_open_projects,
             thread_tree,
             display_origin_labels,
+            session_group_threads,
         };
     }
 
@@ -2870,6 +3047,9 @@ impl Sidebar {
                     Label::new(name.clone()).truncate().into_any_element()
                 };
                 let menu_key = key.clone();
+                let right_click_key = key.clone();
+                let right_click_name = name.clone();
+                let right_click_sidebar = cx.weak_entity();
                 let group_name = SharedString::from(format!("session-group-hover-{ix}"));
                 let menu_handle = self
                     .session_group_menu_handles
@@ -2878,16 +3058,8 @@ impl Sidebar {
                     .clone();
                 let is_menu_open = menu_handle.is_deployed();
                 let sidebar = cx.weak_entity();
-                let project =
-                    self.contents.entries[..ix]
-                        .iter()
-                        .rev()
-                        .find_map(|entry| match entry {
-                            ListEntry::ProjectHeader { key, .. } => Some(key.clone()),
-                            _ => None,
-                        });
                 let new_thread_key = key.clone();
-                let new_thread_button = false.then(|| {
+                let new_thread_button = Some({
                     IconButton::new(
                         SharedString::from(format!("session-group-new-thread-{ix}")),
                         IconName::Plus,
@@ -2896,17 +3068,10 @@ impl Sidebar {
                     .tooltip(Tooltip::text("Start New Thread in Group"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        if let Some(project) = project.clone() {
-                            this.create_thread_in_session_group(
-                                project,
-                                new_thread_key.clone(),
-                                window,
-                                cx,
-                            );
-                        }
+                        this.new_thread_in_session_group(new_thread_key.clone(), window, cx);
                     }))
                 });
-                let menu = false.then(|| {
+                let menu = Some({
                     PopoverMenu::new(SharedString::from(format!("session-group-menu-{ix}")))
                         .with_handle(menu_handle)
                         .on_open(Rc::new({
@@ -2923,40 +3088,16 @@ impl Sidebar {
                             .icon_size(IconSize::Small),
                         )
                         .menu(move |window, cx| {
-                            let rename_key = menu_key.clone();
-                            let delete_key = menu_key.clone();
-                            let sidebar_rename = sidebar.clone();
-                            let sidebar_delete = sidebar.clone();
-                            let name = name.clone();
-                            Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                                menu.entry("Rename Group", None, move |window, cx| {
-                                    sidebar_rename
-                                        .update(cx, |sidebar, cx| {
-                                            sidebar.start_renaming_session_group(
-                                                ix,
-                                                rename_key.clone(),
-                                                name.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        })
-                                        .ok();
-                                })
-                                .entry(
-                                    "Delete Group",
-                                    None,
-                                    move |_, cx| {
-                                        sidebar_delete
-                                            .update(cx, |sidebar, cx| {
-                                                sidebar.delete_session_group(delete_key.clone(), cx)
-                                            })
-                                            .ok();
-                                    },
-                                )
-                            }))
+                            Some(Self::session_group_context_menu(
+                                sidebar.clone(),
+                                menu_key.clone(),
+                                name.clone(),
+                                window,
+                                cx,
+                            ))
                         })
                 });
-                h_flex()
+                let row = h_flex()
                     .id(SharedString::from(format!("session-group-{ix}")))
                     .group(&group_name)
                     .px_1p5()
@@ -3042,6 +3183,18 @@ impl Sidebar {
                         }
                         this.schedule_update_entries(false, cx);
                     }))
+                    .into_any_element();
+                right_click_menu(SharedString::from(format!("session-group-context-{ix}")))
+                    .trigger(move |_, _, _| row)
+                    .menu(move |window, cx| {
+                        Self::session_group_context_menu(
+                            right_click_sidebar.clone(),
+                            right_click_key.clone(),
+                            right_click_name.clone(),
+                            window,
+                            cx,
+                        )
+                    })
                     .into_any_element()
             }
             ListEntry::Terminal(terminal) => {
@@ -7822,6 +7975,12 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.view, SidebarView::Groups)
+            && let Some(key) = self.selected_session_group_key()
+        {
+            self.new_thread_in_session_group(key, window, cx);
+            return;
+        }
         if let Some(key) = self.selected_group_key() {
             self.set_group_expanded(&key, true, cx);
             self.selection = None;
@@ -7838,6 +7997,18 @@ impl Sidebar {
         } else if let Some(workspace) = self.active_workspace(cx) {
             self.create_new_entry(&workspace, window, cx);
         }
+    }
+
+    fn selected_session_group_key(&self) -> Option<SessionGroupKey> {
+        let index = self.selection?;
+        for entry in self.contents.entries.get(..=index)?.iter().rev() {
+            match entry {
+                ListEntry::SessionGroupHeader { key, .. } => return Some(key.clone()),
+                ListEntry::ProjectsSection | ListEntry::ProjectHeader { .. } => return None,
+                ListEntry::Thread(_) | ListEntry::Terminal(_) => {}
+            }
+        }
+        None
     }
 
     fn new_terminal_thread(
