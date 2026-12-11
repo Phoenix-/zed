@@ -56,6 +56,7 @@ pub struct SessionGroups {
     dirty: HashSet<CatalogKey>,
     moving: HashSet<String>,
     pending_drafts: HashMap<ThreadId, (String, SessionAttributes)>,
+    creating_drafts: HashMap<ThreadId, Weak<()>>,
 }
 
 impl SessionGroups {
@@ -175,12 +176,20 @@ impl SessionGroups {
         session_id: Option<&acp::SessionId>,
         thread_id: ThreadId,
     ) -> Option<(String, String)> {
-        let (service_id, attributes) = match session_id {
-            Some(session_id) => (
-                self.list_for_source(source)?.service_id()?.to_owned(),
-                self.attributes(source, session_id)?.clone(),
-            ),
-            None => self.pending_draft(thread_id)?,
+        let pending = self
+            .is_draft_creation_in_progress(thread_id)
+            .then(|| self.pending_draft(thread_id))
+            .flatten();
+        let (service_id, attributes) = if let Some(pending) = pending {
+            pending
+        } else {
+            match session_id {
+                Some(session_id) => (
+                    self.list_for_source(source)?.service_id()?.to_owned(),
+                    self.attributes(source, session_id)?.clone(),
+                ),
+                None => self.pending_draft(thread_id)?,
+            }
         };
         let group_id = attributes
             .get("gorynych/group")?
@@ -193,8 +202,26 @@ impl SessionGroups {
             .then(|| (service_id, group_id.to_owned()))
     }
 
+    pub fn begin_draft_creation(&mut self, thread_id: ThreadId) -> Rc<()> {
+        self.creating_drafts
+            .retain(|_, guard| guard.strong_count() > 0);
+        let guard = Rc::new(());
+        self.creating_drafts
+            .insert(thread_id, Rc::downgrade(&guard));
+        guard
+    }
+
+    pub fn is_draft_creation_in_progress(&self, thread_id: ThreadId) -> bool {
+        self.creating_drafts
+            .get(&thread_id)
+            .is_some_and(|guard| guard.upgrade().is_some())
+    }
+
     pub fn finish_pending_draft(&mut self, thread_id: ThreadId) {
-        self.pending_drafts.remove(&thread_id);
+        if !self.is_draft_creation_in_progress(thread_id) {
+            self.pending_drafts.remove(&thread_id);
+            self.creating_drafts.remove(&thread_id);
+        }
     }
 
     pub fn apply_group(

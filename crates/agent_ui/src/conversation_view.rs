@@ -1483,6 +1483,17 @@ impl ConversationView {
                 })
                 .ok()
                 .flatten();
+            let creation_guard = if resume_session_id.is_none() {
+                this.update_in(cx, |this, _, cx| {
+                    crate::session_groups::SessionGroups::try_global(cx).map(|store| {
+                        store.update(cx, |store, _| store.begin_draft_creation(this.thread_id))
+                    })
+                })
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
             let Some(recovering) = this
                 .read_with(cx, |this, _| this.recovery.is_some())
                 .log_err()
@@ -1569,7 +1580,42 @@ impl ConversationView {
                     }
                     Err(error)
                 }
-                Ok(thread) => Ok(thread),
+                Ok(thread) => {
+                    if resume_session_id.is_none() {
+                        let session_id =
+                            thread.read_with(cx, |thread, _| thread.session_id().clone());
+                        if let Err(error) = Self::reconcile_pending_group(
+                            &this,
+                            &connection,
+                            &session_id,
+                            &pending_attributes,
+                            cx,
+                        )
+                        .await
+                        {
+                            log::error!("Failed to apply pending session group: {error:#}");
+                            this.update_in(cx, |this, _, cx| {
+                                struct GroupUpdateFailed;
+                                this.workspace
+                                    .update(cx, |workspace, cx| {
+                                        workspace.show_toast(
+                                            workspace::Toast::new(
+                                                workspace::notifications::NotificationId::unique::<
+                                                    GroupUpdateFailed,
+                                                >(),
+                                                "Failed to apply the selected session group.",
+                                            )
+                                            .autohide(),
+                                            cx,
+                                        );
+                                    })
+                                    .log_err();
+                            })
+                            .log_err();
+                        }
+                    }
+                    Ok(thread)
+                }
             };
 
             this.update_in(cx, |this, window, cx| {
@@ -1668,6 +1714,7 @@ impl ConversationView {
                 };
             })
             .log_err();
+            drop(creation_guard);
         });
 
         let loading_view = cx.new(|_cx| LoadingView {
@@ -1678,6 +1725,72 @@ impl ConversationView {
             _loading: loading_view,
             connection: None,
             _request_elicitation_subscription: None,
+        }
+    }
+
+    async fn reconcile_pending_group(
+        this: &WeakEntity<Self>,
+        connection: &Rc<dyn AgentConnection>,
+        session_id: &acp_v2::SessionId,
+        initial: &Option<(String, acp_thread::SessionAttributes)>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> Result<()> {
+        let mut applied = initial
+            .as_ref()
+            .and_then(|(_, attributes)| attributes.get("gorynych/group"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        loop {
+            let pending = this.read_with(cx, |this, cx| {
+                crate::session_groups::SessionGroups::try_global(cx)
+                    .and_then(|store| store.read(cx).pending_draft(this.thread_id))
+            })?;
+            let Some((service_id, attributes)) = pending else {
+                return Ok(());
+            };
+            let desired = attributes
+                .get("gorynych/group")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if desired == applied {
+                return Ok(());
+            }
+            let task = cx.update(|_, cx| {
+                let list = connection
+                    .session_list(cx)
+                    .filter(|list| {
+                        list.is_alive()
+                            && list.supports_session_attributes()
+                            && list.service_id() == Some(service_id.as_str())
+                    })
+                    .ok_or_else(|| {
+                        anyhow!("The selected agent is not connected to the session group service.")
+                    })?;
+                Ok::<_, anyhow::Error>(list.patch_session_attributes(
+                    session_id,
+                    serde_json::Map::from_iter([("gorynych/group".into(), desired.clone())]),
+                    cx,
+                ))
+            })??;
+            let attributes = task.await?;
+            cx.update(|_, cx| {
+                if let Some(store) = crate::session_groups::SessionGroups::try_global(cx) {
+                    let source = this
+                        .read_with(cx, |this, cx| {
+                            crate::session_auto_import::SessionSource::new(
+                                connection.agent_id(),
+                                this.project.read(cx).remote_connection_options(cx),
+                            )
+                        })
+                        .ok();
+                    if let Some(source) = source {
+                        store.update(cx, |store, cx| {
+                            store.set_attributes(&source, session_id.clone(), attributes, cx)
+                        });
+                    }
+                }
+            })?;
+            applied = desired;
         }
     }
 

@@ -8,20 +8,20 @@ use ui::{Modal, ModalFooter, ModalHeader, Section, prelude::*};
 use util::ResultExt as _;
 use workspace::ModalView;
 
-use crate::{SessionGroupMoveTarget, Sidebar};
+use crate::{SessionGroupMoveRequest, Sidebar};
 
 pub(crate) struct GroupNameModal {
     editor: Entity<Editor>,
     sidebar: WeakEntity<Sidebar>,
     service_id: String,
-    target: Option<SessionGroupMoveTarget>,
+    target: Option<SessionGroupMoveRequest>,
 }
 
 impl GroupNameModal {
     pub(crate) fn new(
         sidebar: WeakEntity<Sidebar>,
         service_id: String,
-        target: Option<SessionGroupMoveTarget>,
+        target: Option<SessionGroupMoveRequest>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {

@@ -425,6 +425,13 @@ enum SessionGroupMoveTarget {
     },
 }
 
+#[derive(Clone, Debug)]
+struct SessionGroupMoveRequest {
+    selected_thread_id: ThreadId,
+    expected_root_id: ThreadId,
+    target: SessionGroupMoveTarget,
+}
+
 enum SessionGroupThreadTarget {
     Open(Entity<Workspace>),
     Closed {
@@ -1724,10 +1731,11 @@ impl Sidebar {
         thread: &ThreadEntry,
         cx: &App,
     ) -> Option<(
-        SessionGroupMoveTarget,
+        SessionGroupMoveRequest,
         String,
         Vec<acp_thread::SessionGroup>,
         bool,
+        Option<SharedString>,
     )> {
         let root = self
             .contents
@@ -1754,20 +1762,33 @@ impl Sidebar {
                 thread_id: root.metadata.thread_id,
             },
         };
-        Some((target, service_id, groups, parent_missing))
+        let root_title = (thread.metadata.thread_id != root.metadata.thread_id)
+            .then(|| root.metadata.display_title());
+        Some((
+            SessionGroupMoveRequest {
+                selected_thread_id: thread.metadata.thread_id,
+                expected_root_id: root.metadata.thread_id,
+                target,
+            },
+            service_id,
+            groups,
+            parent_missing,
+            root_title,
+        ))
     }
 
     fn append_session_group_move_menu(
         mut menu: ContextMenu,
         sidebar: WeakEntity<Self>,
         choices: Option<(
-            SessionGroupMoveTarget,
+            SessionGroupMoveRequest,
             String,
             Vec<acp_thread::SessionGroup>,
             bool,
+            Option<SharedString>,
         )>,
     ) -> ContextMenu {
-        let Some((target, service_id, groups, parent_missing)) = choices else {
+        let Some((request, service_id, groups, parent_missing, root_title)) = choices else {
             return menu;
         };
         if parent_missing {
@@ -1782,20 +1803,28 @@ impl Sidebar {
                     }),
             );
         }
-        menu = menu.submenu("Move to Group", move |mut submenu, _, _| {
+        let label = if root_title.is_some() {
+            "Move Tree to Group"
+        } else {
+            "Move to Group"
+        };
+        menu = menu.submenu(label, move |mut submenu, _, _| {
+            if let Some(title) = root_title.clone() {
+                submenu = submenu.header(format!("Moves {title} and its subthreads"));
+            }
             for (group_id, name) in std::iter::once((None, "Ungrouped".to_string())).chain(
                 groups
                     .iter()
                     .map(|group| (Some(group.group_id.clone()), group.name.clone())),
             ) {
                 let sidebar = sidebar.clone();
-                let target = target.clone();
+                let request = request.clone();
                 let service_id = service_id.clone();
                 submenu = submenu.entry(name, None, move |_, cx| {
                     sidebar
                         .update(cx, |sidebar, cx| {
                             sidebar.move_session_to_group(
-                                target.clone(),
+                                request.clone(),
                                 service_id.clone(),
                                 group_id.clone(),
                                 cx,
@@ -1805,7 +1834,7 @@ impl Sidebar {
                 });
             }
             let sidebar = sidebar.clone();
-            let target = target.clone();
+            let request = request.clone();
             let service_id = service_id.clone();
             submenu
                 .separator()
@@ -1814,7 +1843,7 @@ impl Sidebar {
                         .update(cx, |sidebar, cx| {
                             sidebar.prompt_new_session_group(
                                 service_id.clone(),
-                                Some(target.clone()),
+                                Some(request.clone()),
                                 window,
                                 cx,
                             )
@@ -1858,7 +1887,7 @@ impl Sidebar {
     fn prompt_new_session_group(
         &mut self,
         service_id: String,
-        target: Option<SessionGroupMoveTarget>,
+        target: Option<SessionGroupMoveRequest>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1873,32 +1902,74 @@ impl Sidebar {
         });
     }
 
+    fn current_session_group_root(
+        &mut self,
+        request: &SessionGroupMoveRequest,
+        cx: &mut Context<Self>,
+    ) -> Option<ThreadId> {
+        self.update_entries(cx);
+        let store = ThreadMetadataStore::global(cx);
+        let store = store.read(cx);
+        let selected_id = store
+            .entry(request.selected_thread_id)
+            .map_or(request.selected_thread_id, |metadata| metadata.thread_id);
+        let expected_root_id = store
+            .entry(request.expected_root_id)
+            .map_or(request.expected_root_id, |metadata| metadata.thread_id);
+        self.contents
+            .display_roots
+            .get(&selected_id)
+            .filter(|root| root.metadata.thread_id == expected_root_id)
+            .map(|_| expected_root_id)
+    }
+
     fn move_session_to_group(
         &mut self,
-        target: SessionGroupMoveTarget,
+        request: SessionGroupMoveRequest,
         service_id: String,
         group_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let Some(expected_root_id) = self.current_session_group_root(&request, cx) else {
+            self.group_operation_error("The thread tree changed. Reopen the group menu.", cx);
+            return;
+        };
+        let target = request.target;
         let Some(store) = SessionGroups::try_global(cx) else {
             return;
         };
-        let target = match target {
-            SessionGroupMoveTarget::Draft { source, thread_id } => ThreadMetadataStore::global(cx)
-                .read(cx)
-                .entry(thread_id)
-                .map(|metadata| match metadata.session_id.clone() {
-                    Some(session_id) => SessionGroupMoveTarget::Session {
-                        source: SessionSource::of_thread(metadata),
-                        session_id,
-                    },
-                    None => SessionGroupMoveTarget::Draft {
-                        source: SessionSource::of_thread(metadata),
-                        thread_id: metadata.thread_id,
-                    },
-                })
-                .unwrap_or(SessionGroupMoveTarget::Draft { source, thread_id }),
-            target => target,
+        let target = if store
+            .read(cx)
+            .is_draft_creation_in_progress(expected_root_id)
+        {
+            let source = match target {
+                SessionGroupMoveTarget::Session { source, .. }
+                | SessionGroupMoveTarget::Draft { source, .. } => source,
+            };
+            SessionGroupMoveTarget::Draft {
+                source,
+                thread_id: expected_root_id,
+            }
+        } else {
+            match target {
+                SessionGroupMoveTarget::Draft { source, thread_id } => {
+                    ThreadMetadataStore::global(cx)
+                        .read(cx)
+                        .entry(thread_id)
+                        .map(|metadata| match metadata.session_id.clone() {
+                            Some(session_id) => SessionGroupMoveTarget::Session {
+                                source: SessionSource::of_thread(metadata),
+                                session_id,
+                            },
+                            None => SessionGroupMoveTarget::Draft {
+                                source: SessionSource::of_thread(metadata),
+                                thread_id: metadata.thread_id,
+                            },
+                        })
+                        .unwrap_or(SessionGroupMoveTarget::Draft { source, thread_id })
+                }
+                target => target,
+            }
         };
         let source = match &target {
             SessionGroupMoveTarget::Session { source, .. }
@@ -1983,9 +2054,16 @@ impl Sidebar {
         &mut self,
         service_id: String,
         name: String,
-        target: Option<SessionGroupMoveTarget>,
+        target: Option<SessionGroupMoveRequest>,
         cx: &mut Context<Self>,
     ) {
+        if target
+            .as_ref()
+            .is_some_and(|request| self.current_session_group_root(request, cx).is_none())
+        {
+            self.group_operation_error("The thread tree changed. Reopen the group menu.", cx);
+            return;
+        }
         let Some(store) = SessionGroups::try_global(cx) else {
             return;
         };
