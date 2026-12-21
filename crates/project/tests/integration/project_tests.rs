@@ -3382,6 +3382,63 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
 }
 
 #[gpui::test]
+async fn test_hidden_worktree_store_diagnostics(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "visible": { "visible.rs": "" },
+            "hidden.rs": "",
+            "hidden_dir": { "nested.rs": "" }
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/root/visible").as_ref()], cx).await;
+    let (file, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/root/hidden.rs"), false, cx)
+        })
+        .await
+        .unwrap();
+    let (directory, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/root/hidden_dir"), false, cx)
+        })
+        .await
+        .unwrap();
+    directory
+        .read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+        .await;
+    let (missing, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/root/missing"), false, cx)
+        })
+        .await
+        .unwrap();
+    project.read_with(cx, |project, cx| {
+        let diagnostics = project.worktree_store().read(cx).diagnostics(cx);
+        assert_eq!(diagnostics.visible_worktrees, 1);
+        assert_eq!(diagnostics.hidden_files, 1);
+        assert_eq!(diagnostics.hidden_directories, 1);
+        assert_eq!(diagnostics.hidden_unknown, 1);
+        assert_eq!(diagnostics.hidden_entries, 3);
+        assert_eq!(diagnostics.largest_hidden_entries, 2);
+    });
+    drop((file, directory, missing));
+    cx.run_until_parked();
+    project.read_with(cx, |project, cx| {
+        let diagnostics = project.worktree_store().read(cx).diagnostics(cx);
+        assert_eq!(
+            diagnostics.hidden_files + diagnostics.hidden_directories + diagnostics.hidden_unknown,
+            0
+        );
+        assert_eq!(diagnostics.hidden_entries, 0);
+        assert_eq!(diagnostics.largest_hidden_entries, 0);
+    });
+}
+
+#[gpui::test]
 async fn test_single_file_worktrees_diagnostics(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 

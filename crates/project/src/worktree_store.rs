@@ -3,9 +3,10 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize},
     },
+    time::Instant,
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -255,6 +256,26 @@ impl WorktreeIdCounter {
 
 impl Global for WorktreeIdCounter {}
 
+fn trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("ZED_WORKTREE_DIAGNOSTICS").is_some_and(|value| value == "1")
+    })
+}
+
+pub fn trace_worktree_source(worktree_id: WorktreeId, source: &'static str) {
+    static BUFFER_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static ACP_COUNT: AtomicUsize = AtomicUsize::new(0);
+    let count = if source == "acp_external_location" {
+        &ACP_COUNT
+    } else {
+        &BUFFER_COUNT
+    };
+    if trace_enabled() && count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        log::info!("worktree trace: id {worktree_id} source {source}");
+    }
+}
+
 /// Summarizes worktree ownership and current snapshot sizes.
 #[derive(Debug, Default)]
 pub struct WorktreeStoreDiagnostics {
@@ -266,6 +287,11 @@ pub struct WorktreeStoreDiagnostics {
     pub loading_worktrees: usize,
     pub total_entries: usize,
     pub visible_entries: usize,
+    pub hidden_files: usize,
+    pub hidden_directories: usize,
+    pub hidden_unknown: usize,
+    pub hidden_entries: usize,
+    pub largest_hidden_entries: usize,
     pub largest_worktree: Option<LargestWorktreeDiagnostics>,
 }
 
@@ -476,6 +502,16 @@ impl WorktreeStore {
             let visible_entries = snapshot.visible_entry_count();
             diagnostics.total_entries += entries;
             diagnostics.visible_entries += visible_entries;
+            if !worktree.is_visible() {
+                match snapshot.root_entry() {
+                    Some(entry) if entry.is_file() => diagnostics.hidden_files += 1,
+                    Some(entry) if entry.is_dir() => diagnostics.hidden_directories += 1,
+                    _ => diagnostics.hidden_unknown += 1,
+                }
+                diagnostics.hidden_entries += entries;
+                diagnostics.largest_hidden_entries =
+                    diagnostics.largest_hidden_entries.max(entries);
+            }
 
             let is_largest = diagnostics
                 .largest_worktree
@@ -993,7 +1029,7 @@ impl WorktreeStore {
             });
 
             this.update(cx, |this, cx| {
-                this.add(&worktree, cx);
+                this.add_with_origin(&worktree, "remote", cx);
             });
             Ok(worktree)
         })
@@ -1043,7 +1079,7 @@ impl WorktreeStore {
             )
             .await?;
 
-            this.update(cx, |this, cx| this.add(&worktree, cx))?;
+            this.update(cx, |this, cx| this.add_with_origin(&worktree, "local", cx))?;
 
             if visible {
                 cx.update(|cx| {
@@ -1056,6 +1092,17 @@ impl WorktreeStore {
     }
 
     pub fn add(&mut self, worktree: &Entity<Worktree>, cx: &mut Context<Self>) {
+        self.add_with_origin(worktree, "attached", cx);
+    }
+
+    fn add_with_origin(
+        &mut self,
+        worktree: &Entity<Worktree>,
+        origin: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        static VISIBLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static HIDDEN_COUNT: AtomicUsize = AtomicUsize::new(0);
         let worktree_id = worktree.read(cx).id();
         debug_assert!(self.worktrees().all(|w| w.read(cx).id() != worktree_id));
 
@@ -1066,6 +1113,21 @@ impl WorktreeStore {
             WorktreeHandle::Weak(worktree.downgrade())
         };
         self.worktrees.push(handle);
+
+        let visible = worktree.read(cx).is_visible();
+        let count = if visible {
+            &VISIBLE_COUNT
+        } else {
+            &HIDDEN_COUNT
+        };
+        let trace_start = (trace_enabled()
+            && count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64)
+            .then(Instant::now);
+        if trace_start.is_some() {
+            log::info!(
+                "worktree trace: id {worktree_id} added origin {origin} visible {visible} strong {push_strong_handle}"
+            );
+        }
 
         cx.emit(WorktreeStoreEvent::WorktreeAdded(worktree.clone()));
         self.send_project_updates(cx);
@@ -1102,6 +1164,13 @@ impl WorktreeStore {
         })
         .detach();
         cx.observe_release(worktree, move |this, worktree, cx| {
+            if let Some(started) = trace_start {
+                log::info!(
+                    "worktree trace: id {} released after {} ms",
+                    worktree.id(),
+                    started.elapsed().as_millis()
+                );
+            }
             cx.emit(WorktreeStoreEvent::WorktreeReleased(
                 handle_id,
                 worktree.id(),

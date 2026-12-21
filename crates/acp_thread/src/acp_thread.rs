@@ -1958,16 +1958,23 @@ impl ToolCall {
         let buffer = project
             .update(cx, |project, cx| {
                 if let Some(path) = project.project_path_for_absolute_path(&location.path, cx) {
-                    Some(project.open_buffer(path, cx))
+                    Some((project.open_buffer(path, cx), false))
                 } else if project.path_style(cx).is_absolute(&location.path) {
-                    Some(project.open_local_buffer(&location.path, cx))
+                    Some((project.open_local_buffer(&location.path, cx), true))
                 } else {
                     None
                 }
             })
             .ok()??;
+        let (buffer, external_location) = buffer;
         let buffer = buffer.await.log_err()?;
-        let position = buffer.update(cx, |buffer, _| {
+        let position = buffer.update(cx, |buffer, cx| {
+            if external_location && let Some(file) = buffer.file() {
+                project::worktree_store::trace_worktree_source(
+                    file.worktree_id(cx),
+                    "acp_external_location",
+                );
+            }
             let snapshot = buffer.snapshot();
             if let Some(line) = location.line {
                 let row = line.saturating_sub(1);
@@ -20158,6 +20165,15 @@ mod tests {
                 .upgrade()
                 .expect("resolved location should keep an open buffer");
             assert_eq!(buffer.read(cx).text(), "skill body\nsecond line");
+            assert!(thread.shared_buffers.contains_key(&buffer));
+            let diagnostics = thread
+                .project
+                .read(cx)
+                .worktree_store()
+                .read(cx)
+                .diagnostics(cx);
+            assert_eq!(diagnostics.hidden_files, 1);
+            assert_eq!(diagnostics.hidden_directories, 0);
             // ACP numbers lines from 1, so line 2 is the buffer's second row.
             assert_eq!(
                 agent_location
