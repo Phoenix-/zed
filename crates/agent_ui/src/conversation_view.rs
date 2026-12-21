@@ -22967,6 +22967,61 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_external_session_message_participant_labels(cx: &mut TestAppContext) {
+        use crate::thread_metadata_store::{ThreadMetadata, WorktreePaths};
+
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let view = active_thread(&conversation_view, cx);
+        let agent_id = view.read_with(cx, |view, _| view.agent_id.clone());
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                for (session, agent, title) in [
+                    ("external-titled", agent_id.clone(), Some("Agent title")),
+                    (
+                        "external-titled",
+                        Agent::NativeAgent.id(),
+                        Some("Wrong title"),
+                    ),
+                    ("external-untitled", agent_id.clone(), None),
+                    ("other-source", Agent::NativeAgent.id(), Some("Wrong agent")),
+                ] {
+                    store.save(
+                        ThreadMetadata {
+                            thread_id: ThreadId::new(),
+                            session_id: Some(acp_v2::SessionId::new(session)),
+                            agent_id: agent,
+                            title: title.map(Into::into),
+                            title_override: None,
+                            updated_at: chrono::Utc::now(),
+                            created_at: None,
+                            interacted_at: None,
+                            worktree_paths: WorktreePaths::default(),
+                            remote_connection: None,
+                            archived: false,
+                        },
+                        cx,
+                    );
+                }
+            });
+        });
+        view.read_with(cx, |view, cx| {
+            for (session, expected) in [
+                ("external-titled", Some("Agent title")),
+                ("external-untitled", Some("external")),
+                ("other-source", None),
+                ("unknown", None),
+            ] {
+                assert_eq!(
+                    view.session_message_participant_label(&acp_v2::SessionId::new(session), cx),
+                    expected.map(SharedString::from)
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
     async fn test_session_message_participant_opens_its_session(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new();
