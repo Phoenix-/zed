@@ -1,4 +1,7 @@
-use acp_thread::{AgentConnection, StubAgentConnection};
+use acp_thread::{
+    AgentConnection, AgentSessionList, AgentSessionListRequest, AgentSessionListResponse,
+    StubAgentConnection,
+};
 use agent_client_protocol::v2::schema as acp;
 use agent_servers::{AgentServer, AgentServerDelegate};
 use gpui::{
@@ -10,6 +13,7 @@ use project::Project;
 use settings::SettingsStore;
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,6 +21,123 @@ use workspace::{MultiWorkspace, Sidebar as WorkspaceSidebar, SidebarEvent, Sideb
 
 use crate::AgentPanel;
 use crate::agent_panel;
+
+pub struct TestServiceSessionList {
+    pub service_id: Option<&'static str>,
+}
+
+impl AgentSessionList for TestServiceSessionList {
+    fn service_id(&self) -> Option<&str> {
+        self.service_id
+    }
+
+    fn list_sessions(
+        &self,
+        _request: AgentSessionListRequest,
+        _cx: &mut App,
+    ) -> Task<anyhow::Result<AgentSessionListResponse>> {
+        Task::ready(Ok(AgentSessionListResponse::new(Vec::new())))
+    }
+
+    fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+        self
+    }
+}
+
+#[derive(Clone)]
+pub struct TestServiceConnection {
+    pub agent_id: &'static str,
+}
+
+#[derive(Default)]
+pub struct TestServiceLists(pub HashMap<&'static str, Rc<dyn AgentSessionList>>);
+
+impl gpui::Global for TestServiceLists {}
+
+impl TestServiceConnection {
+    fn thread(
+        self: Rc<Self>,
+        session_id: acp::SessionId,
+        project: Entity<Project>,
+        cx: &mut App,
+    ) -> Entity<acp_thread::AcpThread> {
+        let action_log = cx.new(|_| action_log::ActionLog::new(project.clone()));
+        cx.new(|cx| {
+            acp_thread::AcpThread::new(
+                None,
+                None,
+                None,
+                self,
+                project,
+                action_log,
+                session_id,
+                watch::Receiver::constant(acp::PromptCapabilities::new()),
+                cx,
+            )
+        })
+    }
+}
+
+impl AgentConnection for TestServiceConnection {
+    fn agent_id(&self) -> AgentId {
+        self.agent_id.into()
+    }
+
+    fn telemetry_id(&self) -> gpui::SharedString {
+        self.agent_id.into()
+    }
+
+    fn new_session(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        _work_dirs: workspace::PathList,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Entity<acp_thread::AcpThread>>> {
+        Task::ready(Ok(self.thread(
+            acp::SessionId::new("source-session"),
+            project,
+            cx,
+        )))
+    }
+
+    fn supports_load_session(&self) -> bool {
+        true
+    }
+
+    fn load_session(
+        self: Rc<Self>,
+        session_id: acp::SessionId,
+        project: Entity<Project>,
+        _work_dirs: workspace::PathList,
+        _title: Option<gpui::SharedString>,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Entity<acp_thread::AcpThread>>> {
+        Task::ready(Ok(self.thread(session_id, project, cx)))
+    }
+
+    fn auth_methods(&self) -> &[acp::AuthMethod] {
+        &[]
+    }
+
+    fn authenticate(&self, _method: acp::AuthMethodId, _cx: &mut App) -> Task<anyhow::Result<()>> {
+        Task::ready(Ok(()))
+    }
+
+    fn cancel(&self, _session_id: &acp::SessionId, _cx: &mut App) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn session_list(&self, cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
+        cx.try_global::<TestServiceLists>()?
+            .0
+            .get(self.agent_id)
+            .cloned()
+    }
+
+    fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+        self
+    }
+}
 
 thread_local! {
     static STUB_AGENT_CONNECTION: RefCell<Option<StubAgentConnection>> = const { RefCell::new(None) };

@@ -12311,6 +12311,117 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_cross_agent_session_message_link_opens_matching_service(cx: &mut TestAppContext) {
+        use crate::{
+            session_auto_import::SessionAutoImport,
+            test_support::{TestServiceConnection, TestServiceLists, TestServiceSessionList},
+        };
+        use acp_thread::AgentSessionList;
+
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| crate::session_auto_import::init(cx));
+        let target_agent = Agent::Custom {
+            id: "target".into(),
+        };
+        let target: Rc<dyn AgentSessionList> = Rc::new(TestServiceSessionList {
+            service_id: Some("service"),
+        });
+        let current: Rc<dyn AgentSessionList> = Rc::new(TestServiceSessionList {
+            service_id: Some("service"),
+        });
+        cx.update(|_, cx| {
+            cx.set_global(TestServiceLists(std::collections::HashMap::from([
+                ("source", current.clone()),
+                ("target", target.clone()),
+            ])));
+        });
+        open_thread_with_custom_connection(
+            &panel,
+            TestServiceConnection { agent_id: "source" },
+            &mut cx,
+        );
+        let thread_id = ThreadId::new();
+        let session_id = acp_v2::SessionId::new("target-session");
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(
+                    crate::thread_metadata_store::ThreadMetadata {
+                        thread_id,
+                        session_id: Some(session_id.clone()),
+                        agent_id: target_agent.id(),
+                        title: Some("Target title".into()),
+                        title_override: None,
+                        updated_at: Utc::now(),
+                        created_at: None,
+                        interacted_at: None,
+                        worktree_paths: WorktreePaths::default(),
+                        remote_connection: None,
+                        archived: false,
+                    },
+                    cx,
+                )
+            });
+        });
+        let root = panel.read_with(&cx, |panel, cx| panel.active_agent_thread(cx).unwrap());
+        let root_id = root.read_with(&cx, |thread, _| thread.session_id().clone());
+        root.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_session_message(
+                    acp_v2::SessionMessage::new("message")
+                        .sender_session_id(session_id)
+                        .recipient_session_id(root_id)
+                        .content(vec!["Hello".into()]),
+                    cx,
+                )
+                .expect("session message");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-message-participant-0").is_none());
+        panel.update(&mut cx, |panel, cx| {
+            panel.connection_store.update(cx, |store, cx| {
+                store.restart_connection(
+                    target_agent.clone(),
+                    Rc::new(
+                        crate::test_support::StubAgentServer::new(TestServiceConnection {
+                            agent_id: "target",
+                        })
+                        .with_connection_agent_id(),
+                    ),
+                    cx,
+                );
+            });
+        });
+        cx.update(|_, cx| {
+            SessionAutoImport::try_global(cx)
+                .expect("importer")
+                .update(cx, |importer, cx| {
+                    importer.watch(target_agent.id(), None, target.clone(), cx);
+                });
+        });
+        cx.run_until_parked();
+        let link = cx
+            .debug_bounds("session-message-participant-0")
+            .expect("participant link");
+        cx.simulate_click(link.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, &cx), thread_id);
+        assert_eq!(
+            active_session_id(&panel, &cx),
+            acp_v2::SessionId::new("target-session")
+        );
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                panel
+                    .active_conversation_view()
+                    .unwrap()
+                    .read(cx)
+                    .agent_key(),
+                &target_agent
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_external_session_message_opens_retained_root_with_active_subagent(
         cx: &mut TestAppContext,
     ) {
