@@ -797,6 +797,7 @@ pub struct ThreadView {
     pub agent_icon: IconName,
     pub agent_icon_from_external_svg: Option<SharedString>,
     pub agent_id: AgentId,
+    pub(super) session_list: Option<std::rc::Weak<dyn acp_thread::AgentSessionList>>,
     pub agent_display_name: SharedString,
     pub focus_handle: FocusHandle,
     pub workspace: WeakEntity<Workspace>,
@@ -1119,6 +1120,8 @@ impl ThreadView {
     ) -> Self {
         let session_id = thread.read(cx).session_id().clone();
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
+        let connection = thread.read(cx).connection().clone();
+        let session_list = connection.session_list(cx).map(|list| Rc::downgrade(&list));
 
         subscriptions.push(cx.observe_in(&thread, window, |this, _, window, cx| {
             this.sync_interactivity(window, cx);
@@ -1127,6 +1130,9 @@ impl ThreadView {
         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
         if let Some(store) = ThreadMetadataStore::try_global(cx) {
             subscriptions.push(cx.observe(&store, |_, _, cx| cx.notify()));
+        }
+        if let Some(importer) = crate::session_auto_import::SessionAutoImport::try_global(cx) {
+            subscriptions.push(cx.observe(&importer, |_, _, cx| cx.notify()));
         }
         subscriptions.push(cx.observe_global_in::<settings::SettingsStore>(
             window,
@@ -1411,6 +1417,7 @@ impl ThreadView {
             agent_icon,
             agent_icon_from_external_svg,
             agent_id,
+            session_list,
             agent_display_name,
             workspace,
             entry_view_state,
@@ -9964,14 +9971,32 @@ impl ThreadView {
         let remote = project.read(cx).remote_connection_options(cx);
         let source = crate::session_auto_import::SessionSource::new(self.agent_id.clone(), remote);
         let store = ThreadMetadataStore::try_global(cx)?;
-        store
-            .read(cx)
-            .entries()
-            .find(|metadata| {
-                metadata.session_id.as_ref() == Some(session_id)
-                    && crate::session_auto_import::SessionSource::of_thread(metadata) == source
-            })
-            .cloned()
+        let store = store.read(cx);
+        if let Some(metadata) = store.entries().find(|metadata| {
+            metadata.session_id.as_ref() == Some(session_id)
+                && crate::session_auto_import::SessionSource::of_thread(metadata) == source
+        }) {
+            return Some(metadata.clone());
+        }
+
+        // Gorynych's serviceId identifies a shared session namespace across agent entries.
+        let list = self.session_list.as_ref()?.upgrade()?;
+        if !list.is_alive() {
+            return None;
+        }
+        let service_id = list.service_id()?;
+        let importer = crate::session_auto_import::SessionAutoImport::try_global(cx)?;
+        let importer = importer.read(cx);
+        let mut matches = store.entries().filter(|metadata| {
+            let candidate = crate::session_auto_import::SessionSource::of_thread(metadata);
+            metadata.session_id.as_ref() == Some(session_id)
+                && candidate.is_on_host(remote)
+                && importer
+                    .live_list_for_source(&candidate)
+                    .is_some_and(|candidate_list| candidate_list.service_id() == Some(service_id))
+        });
+        let result = matches.next()?;
+        matches.next().is_none().then(|| result.clone())
     }
 
     pub(super) fn session_message_participant_label(

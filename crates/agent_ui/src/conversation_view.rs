@@ -22967,6 +22967,152 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_cross_agent_session_message_participant_service_scope(cx: &mut TestAppContext) {
+        use crate::{
+            session_auto_import::SessionAutoImport,
+            test_support::TestServiceSessionList,
+            thread_metadata_store::{ThreadMetadata, WorktreePaths},
+        };
+        use acp_thread::AgentSessionList;
+
+        init_test(cx);
+        cx.update(crate::session_auto_import::init);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let view = active_thread(&conversation_view, cx);
+        let current_agent = view.read_with(cx, |view, _| view.agent_id.clone());
+        let current: Rc<dyn AgentSessionList> = Rc::new(TestServiceSessionList {
+            service_id: Some("service"),
+        });
+        view.update(cx, |view, _| {
+            view.session_list = Some(Rc::downgrade(&current))
+        });
+        let same: Rc<dyn AgentSessionList> = Rc::new(TestServiceSessionList {
+            service_id: Some("service"),
+        });
+        let other: Rc<dyn AgentSessionList> = Rc::new(TestServiceSessionList {
+            service_id: Some("different"),
+        });
+        let second: Rc<dyn AgentSessionList> = Rc::new(TestServiceSessionList {
+            service_id: Some("service"),
+        });
+        let unknown: Rc<dyn AgentSessionList> =
+            Rc::new(TestServiceSessionList { service_id: None });
+        let remote_list: Rc<dyn AgentSessionList> = Rc::new(TestServiceSessionList {
+            service_id: Some("service"),
+        });
+        let remote = remote::RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            host: "other-host".into(),
+            ..Default::default()
+        });
+        cx.update(|_, cx| {
+            let importer = SessionAutoImport::try_global(cx).expect("importer");
+            importer.update(cx, |importer, cx| {
+                importer.watch("same".into(), None, same.clone(), cx);
+                importer.watch("other".into(), None, other.clone(), cx);
+                importer.watch("second".into(), None, second.clone(), cx);
+                importer.watch("unknown".into(), None, unknown.clone(), cx);
+                importer.watch(
+                    "remote".into(),
+                    Some(remote.clone()),
+                    remote_list.clone(),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                for (agent, session, title) in [
+                    ("same", "unique", "Other session"),
+                    ("other", "different", "Other service"),
+                    ("unknown", "unknown", "Unknown service"),
+                    ("unconnected", "unconnected", "Disconnected"),
+                    ("same", "ambiguous", "First"),
+                    ("second", "ambiguous", "Second"),
+                    ("same", "priority", "Other agent"),
+                ] {
+                    store.save(
+                        ThreadMetadata {
+                            thread_id: ThreadId::new(),
+                            session_id: Some(acp_v2::SessionId::new(session)),
+                            agent_id: agent.into(),
+                            title: Some(title.into()),
+                            title_override: None,
+                            updated_at: chrono::Utc::now(),
+                            created_at: None,
+                            interacted_at: None,
+                            worktree_paths: WorktreePaths::default(),
+                            remote_connection: None,
+                            archived: false,
+                        },
+                        cx,
+                    );
+                }
+                store.save(
+                    ThreadMetadata {
+                        thread_id: ThreadId::new(),
+                        session_id: Some(acp_v2::SessionId::new("remote")),
+                        agent_id: "remote".into(),
+                        title: Some("Remote session".into()),
+                        title_override: None,
+                        updated_at: chrono::Utc::now(),
+                        created_at: None,
+                        interacted_at: None,
+                        worktree_paths: WorktreePaths::default(),
+                        remote_connection: Some(remote.clone()),
+                        archived: false,
+                    },
+                    cx,
+                );
+                store.save(
+                    ThreadMetadata {
+                        thread_id: ThreadId::new(),
+                        session_id: Some(acp_v2::SessionId::new("priority")),
+                        agent_id: current_agent.clone(),
+                        title: Some("Current agent".into()),
+                        title_override: None,
+                        updated_at: chrono::Utc::now(),
+                        created_at: None,
+                        interacted_at: None,
+                        worktree_paths: WorktreePaths::default(),
+                        remote_connection: None,
+                        archived: false,
+                    },
+                    cx,
+                );
+            });
+        });
+        view.read_with(cx, |view, cx| {
+            for (session, expected) in [
+                ("unique", Some("Other session")),
+                ("different", None),
+                ("unknown", None),
+                ("unconnected", None),
+                ("remote", None),
+                ("ambiguous", None),
+                ("priority", Some("Current agent")),
+            ] {
+                assert_eq!(
+                    view.session_message_participant_label(&acp_v2::SessionId::new(session), cx),
+                    expected.map(SharedString::from)
+                );
+            }
+        });
+        let no_service: Rc<dyn AgentSessionList> =
+            Rc::new(TestServiceSessionList { service_id: None });
+        view.update(cx, |view, _| {
+            view.session_list = Some(Rc::downgrade(&no_service))
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.session_message_participant_label(&acp_v2::SessionId::new("unique"), cx),
+                None
+            )
+        });
+    }
+
+    #[gpui::test]
     async fn test_external_session_message_participant_labels(cx: &mut TestAppContext) {
         use crate::thread_metadata_store::{ThreadMetadata, WorktreePaths};
 
