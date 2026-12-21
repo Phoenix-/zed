@@ -22900,7 +22900,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn create_test_acp_subagent(
+    pub(crate) fn create_test_acp_subagent(
         parent_session_id: acp_v2::SessionId,
         session_id: &str,
         connection: Rc<dyn AgentConnection>,
@@ -22977,15 +22977,49 @@ pub(crate) mod tests {
         let agent_id = view.read_with(cx, |view, _| view.agent_id.clone());
         cx.update(|_, cx| {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                for (session, agent, title) in [
-                    ("external-titled", agent_id.clone(), Some("Agent title")),
+                let remote = Some(remote::RemoteConnectionOptions::Ssh(
+                    remote::SshConnectionOptions {
+                        host: "other-host".into(),
+                        ..Default::default()
+                    },
+                ));
+                for (session, agent, title, title_override, remote_connection) in [
+                    (
+                        "external-titled",
+                        agent_id.clone(),
+                        Some("Agent title"),
+                        Some("Renamed"),
+                        None,
+                    ),
                     (
                         "external-titled",
                         Agent::NativeAgent.id(),
                         Some("Wrong title"),
+                        None,
+                        None,
                     ),
-                    ("external-untitled", agent_id.clone(), None),
-                    ("other-source", Agent::NativeAgent.id(), Some("Wrong agent")),
+                    (
+                        "external-titled",
+                        agent_id.clone(),
+                        Some("Remote title"),
+                        None,
+                        remote.clone(),
+                    ),
+                    ("external-untitled", agent_id.clone(), None, None, None),
+                    (
+                        "other-source",
+                        Agent::NativeAgent.id(),
+                        Some("Wrong agent"),
+                        None,
+                        None,
+                    ),
+                    (
+                        "remote-only",
+                        agent_id.clone(),
+                        Some("Remote only"),
+                        None,
+                        remote,
+                    ),
                 ] {
                     store.save(
                         ThreadMetadata {
@@ -22993,12 +23027,12 @@ pub(crate) mod tests {
                             session_id: Some(acp_v2::SessionId::new(session)),
                             agent_id: agent,
                             title: title.map(Into::into),
-                            title_override: None,
+                            title_override: title_override.map(Into::into),
                             updated_at: chrono::Utc::now(),
                             created_at: None,
                             interacted_at: None,
                             worktree_paths: WorktreePaths::default(),
-                            remote_connection: None,
+                            remote_connection,
                             archived: false,
                         },
                         cx,
@@ -23008,9 +23042,10 @@ pub(crate) mod tests {
         });
         view.read_with(cx, |view, cx| {
             for (session, expected) in [
-                ("external-titled", Some("Agent title")),
+                ("external-titled", Some("Renamed")),
                 ("external-untitled", Some("external")),
                 ("other-source", None),
+                ("remote-only", None),
                 ("unknown", None),
             ] {
                 assert_eq!(

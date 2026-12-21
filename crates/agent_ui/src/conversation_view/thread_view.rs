@@ -9886,9 +9886,12 @@ impl ThreadView {
             let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
                 return;
             };
-            let participant_view = panel
+            let participant_conversation = panel
                 .read(cx)
                 .conversation_view_for_id(&metadata.thread_id, cx)
+                .cloned();
+            let participant_view = participant_conversation
+                .as_ref()
                 .and_then(|view| view.read(cx).root_thread_view());
             let linked_entry_ix = participant_view.as_ref().and_then(|view| {
                 let thread = self.thread.read(cx);
@@ -9901,6 +9904,7 @@ impl ThreadView {
                     .read(cx)
                     .linked_session_message(message, thread.session_id())
             });
+            let session_id = session_id.clone();
             window.defer(cx, move |window, cx| {
                 panel.update(cx, |panel, cx| {
                     panel.load_agent_thread(
@@ -9914,6 +9918,11 @@ impl ThreadView {
                         cx,
                     );
                 });
+                if let Some(conversation) = participant_conversation {
+                    conversation.update(cx, |conversation, cx| {
+                        conversation.navigate_to_thread(session_id, window, cx);
+                    });
+                }
                 if let (Some(view), Some(entry_ix)) = (participant_view, linked_entry_ix) {
                     view.update(cx, |view, cx| view.scroll_to_entry(entry_ix, cx));
                 }
