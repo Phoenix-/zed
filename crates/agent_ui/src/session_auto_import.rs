@@ -303,6 +303,23 @@ impl KnownSessions {
 }
 
 impl SessionAutoImport {
+    pub(crate) fn try_global(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<GlobalSessionAutoImport>()
+            .map(|global| global._auto_import.clone())
+    }
+
+    pub(crate) fn live_list_for_source(
+        &self,
+        source: &SessionSource,
+    ) -> Option<Rc<dyn AgentSessionList>> {
+        self.watchers.iter().find_map(|watcher| {
+            (&watcher.source == source)
+                .then(|| watcher.session_list.upgrade())
+                .flatten()
+                .filter(|list| list.is_alive())
+        })
+    }
+
     fn new(cx: &mut Context<Self>) -> Self {
         #[cfg(any(test, feature = "test-support"))]
         let db = SessionAutoImportDb(gpui::block_on(db::open_test_db::<SessionAutoImportDb>(
@@ -505,6 +522,9 @@ impl SessionAutoImport {
             }
             keep
         });
+        if !unwatched.is_empty() {
+            cx.notify();
+        }
         unwatched.retain(|source| {
             !self
                 .watchers
@@ -717,6 +737,7 @@ impl SessionAutoImport {
             session_list: Rc::downgrade(&session_list),
             task,
         });
+        cx.notify();
     }
 
     /// A watcher stops when its session list goes, which may be after the
@@ -735,6 +756,7 @@ impl SessionAutoImport {
                 forget_open_elsewhere(&watcher.source, cx);
                 forget_session_activity(&watcher.source, cx);
             }
+            cx.notify();
         }
         self.sync_all_stores(cx);
     }
