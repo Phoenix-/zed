@@ -9483,6 +9483,124 @@ exit 7
     }
 
     #[gpui::test]
+    async fn v1_terminal_info_command_and_title_fallback(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let thread = cx
+            .update(|cx| {
+                Rc::new(acp_thread::StubAgentConnection::new()).new_session(
+                    project,
+                    PathList::default(),
+                    cx,
+                )
+            })
+            .await
+            .expect("session");
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let sessions = Rc::new(RefCell::new(HashMap::default()));
+        sessions.borrow_mut().insert(
+            session_id.clone(),
+            AcpSession {
+                thread: thread.downgrade(),
+                subagent_root: None,
+                replay: None,
+                suppress_abort_err: false,
+                session_modes: None,
+                config_options: None,
+                default_config_task: None,
+                _release_subscription: Subscription::new(|| {}),
+            },
+        );
+        let context = ClientContext {
+            auth_status: Default::default(),
+            sessions,
+            session_list: Rc::new(RefCell::new(None)),
+            request_elicitations: cx.new(|_| ElicitationStore::default()),
+            active_request_scopes: None,
+            pending_session_updates: None,
+            accepts_subagent_updates: false,
+            session_state: Rc::new(RefCell::new(SessionStateExtension::from_enabled(false))),
+        };
+        for (id, info, expected) in [
+            (
+                "with-command",
+                serde_json::json!({"terminal_id": "with-command", "command": "ls -la"}),
+                "ls -la",
+            ),
+            (
+                "without-command",
+                serde_json::json!({"terminal_id": "without-command"}),
+                "Count files",
+            ),
+        ] {
+            let mut call = acp::ToolCall::new(id, "Count files");
+            call.meta = Some(
+                serde_json::from_value(serde_json::json!({"terminal_info": info})).expect("meta"),
+            );
+            handle_session_notification(
+                acp::SessionNotification::new(
+                    session_id.0.to_string(),
+                    acp::SessionUpdate::ToolCall(call),
+                ),
+                &mut cx.to_async(),
+                &context,
+            );
+            thread.read_with(cx, |thread, cx| {
+                let terminal = thread
+                    .terminal(acp_v2::TerminalId::new(id))
+                    .expect("terminal");
+                assert_eq!(
+                    terminal
+                        .read(cx)
+                        .display_state()
+                        .expect("display")
+                        .command(),
+                    Some(expected)
+                );
+                assert_eq!(
+                    terminal
+                        .read(cx)
+                        .display_state()
+                        .expect("display")
+                        .reported_command(),
+                    (id == "with-command").then_some("ls -la")
+                );
+            });
+        }
+        handle_session_notification(
+            acp::SessionNotification::new(
+                session_id.0.to_string(),
+                acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                    "without-command",
+                    acp::ToolCallUpdateFields::new().title("Updated description"),
+                )),
+            ),
+            &mut cx.to_async(),
+            &context,
+        );
+        thread.read_with(cx, |thread, cx| {
+            let terminal = thread
+                .terminal(acp_v2::TerminalId::new("without-command"))
+                .expect("terminal");
+            assert_eq!(
+                terminal
+                    .read(cx)
+                    .display_state()
+                    .expect("display")
+                    .reported_command(),
+                None
+            );
+            let (_, tool) = thread
+                .tool_call(&acp_v2::ToolCallId::new("without-command"))
+                .expect("tool");
+            assert_eq!(tool.label.read(cx).source(), "Updated description");
+        });
+    }
+
+    #[gpui::test]
     async fn v1_subagent_state_snapshots_drive_child_activity(cx: &mut gpui::TestAppContext) {
         use acp_thread::ThreadStatus;
 
@@ -12137,6 +12255,7 @@ fn handle_session_notification(
                     let cwd = terminal_info
                         .get("cwd")
                         .and_then(|v| v.as_str().map(PathBuf::from));
+                    let command = terminal_info.get("command").and_then(|v| v.as_str());
 
                     thread
                         .update(cx, |thread, cx| {
@@ -12151,7 +12270,7 @@ fn handle_session_notification(
                             let lower = cx.new(|cx| builder.subscribe(cx));
                             thread.on_terminal_provider_event(
                                 TerminalProviderEvent::Created {
-                                    terminal_id,
+                                    terminal_id: terminal_id.clone(),
                                     label: tc.title.clone(),
                                     cwd,
                                     output_byte_limit: None,
@@ -12159,6 +12278,18 @@ fn handle_session_notification(
                                 },
                                 cx,
                             );
+                            if let Some(command) = command {
+                                thread
+                                    .upsert_display_terminal(
+                                        acp_v2::TerminalId::new(terminal_id.0),
+                                        acp_thread::DisplayTerminalPatch {
+                                            command: MaybeUndefined::Value(command.to_owned()),
+                                            ..Default::default()
+                                        },
+                                        cx,
+                                    )
+                                    .log_err();
+                            }
                         })
                         .log_err();
                 }

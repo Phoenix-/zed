@@ -1236,6 +1236,12 @@ pub struct ToolCall {
     pub sandbox_not_applied: Option<SandboxNotAppliedReason>,
 }
 
+impl ToolCall {
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PermissionRequestId(Uuid);
@@ -1859,16 +1865,6 @@ impl ToolCall {
         let command_output = self.kind() == &acp_v2::ToolKind::Execute;
         if !self.structured_content.is_empty() {
             self.raw_output_content = None;
-            for content in &self.structured_content {
-                if let ToolCallContent::ContentBlock { block, .. } = content
-                    && let Some(acp_v2::ContentBlock::Text(_)) = &block.source
-                    && let Some(markdown) = block.markdown()
-                {
-                    markdown.update(cx, |markdown, cx| {
-                        markdown.set_parse_links_only(command_output, cx);
-                    });
-                }
-            }
             return;
         }
         let Some(text) = self.raw_output.as_ref().and_then(raw_output_text) else {
@@ -11753,6 +11749,15 @@ mod tests {
                     reused.read(cx).command().read(cx).source(),
                     "```\nactual command\n```"
                 );
+                assert_eq!(
+                    reused
+                        .read(cx)
+                        .reported_command_label()
+                        .expect("reported command")
+                        .read(cx)
+                        .source(),
+                    "actual command"
+                );
                 assert!(lower.read(cx).get_content().contains("early"));
                 let (_, tool) = thread.tool_call(&tool_id).expect("tool");
                 assert_eq!(tool.label.read(cx).source(), "New caption");
@@ -11927,6 +11932,9 @@ mod tests {
                 .terminal(acp_v2::TerminalId::new(terminal_id.0))
                 .expect("hydrated terminal");
             assert_eq!(reused, terminal);
+            reused.update(cx, |terminal, cx| {
+                terminal.update_command_label("new title", cx)
+            });
             let terminal = reused.read(cx);
             assert_eq!(terminal.inner(), &renderer);
             assert_ne!(terminal.inner(), &incoming_renderer);

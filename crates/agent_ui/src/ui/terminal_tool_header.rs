@@ -19,6 +19,7 @@ pub struct TerminalToolHeader {
     id: SharedString,
     hover_group: SharedString,
     working_dir: SharedString,
+    heading: Option<SharedString>,
     is_expanded: bool,
     elapsed: Option<Duration>,
     running: bool,
@@ -32,6 +33,7 @@ pub struct TerminalToolHeader {
     stop_description: SharedString,
     command_slot: Option<AnyElement>,
     show_command_in_row: bool,
+    hide_command: bool,
 
     rounded_top: bool,
     rounded_bottom: bool,
@@ -48,6 +50,7 @@ impl TerminalToolHeader {
             id: id.into(),
             hover_group: hover_group.into(),
             working_dir: working_dir.into(),
+            heading: None,
             is_expanded,
             elapsed: None,
             running: false,
@@ -61,6 +64,7 @@ impl TerminalToolHeader {
             stop_description: "Also possible by placing your cursor inside the terminal and using regular terminal bindings.".into(),
             command_slot: None,
             show_command_in_row: false,
+            hide_command: false,
 
             rounded_top: false,
             rounded_bottom: false,
@@ -125,6 +129,16 @@ impl TerminalToolHeader {
         self
     }
 
+    pub fn heading(mut self, heading: Option<SharedString>) -> Self {
+        self.heading = heading;
+        self
+    }
+
+    pub fn hide_command(mut self, hide: bool) -> Self {
+        self.hide_command = hide;
+        self
+    }
+
     pub fn stop_description(mut self, description: impl Into<SharedString>) -> Self {
         self.stop_description = description.into();
         self
@@ -146,6 +160,7 @@ impl RenderOnce for TerminalToolHeader {
             id,
             hover_group,
             working_dir,
+            heading,
             is_expanded,
             elapsed,
             running,
@@ -159,6 +174,7 @@ impl RenderOnce for TerminalToolHeader {
             stop_description,
             mut command_slot,
             show_command_in_row,
+            hide_command,
             rounded_top,
             rounded_bottom,
         } = self;
@@ -186,7 +202,7 @@ impl RenderOnce for TerminalToolHeader {
             .when(!show_command_in_row, |row| {
                 row.child(
                     div().w_full().min_w_0().overflow_hidden().child(
-                        Label::new(working_dir)
+                        Label::new(heading.clone().unwrap_or_else(|| working_dir.clone()))
                             .buffer_font(cx)
                             .size(LabelSize::XSmall)
                             .color(Color::Muted)
@@ -317,7 +333,17 @@ impl RenderOnce for TerminalToolHeader {
             .when(rounded_top, |header| header.rounded_t_md())
             .when(rounded_bottom, |header| header.rounded_b_md())
             .child(header_row)
-            .children(command_slot)
+            .when(is_expanded && heading.is_some(), |header| {
+                header.child(
+                    div().px_1p5().child(
+                        Label::new(working_dir)
+                            .buffer_font(cx)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+                )
+            })
+            .when(!hide_command, |header| header.children(command_slot))
     }
 }
 

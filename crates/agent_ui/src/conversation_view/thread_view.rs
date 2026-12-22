@@ -419,6 +419,26 @@ fn command_card_text_style(window: &Window, cx: &App) -> MarkdownStyle {
     style
 }
 
+fn terminal_heading<'a>(title: Option<&'a str>, command: Option<&str>) -> Option<&'a str> {
+    title.filter(|title| command.is_some_and(|command| command != *title))
+}
+
+fn hide_terminal_command(is_expanded: bool, needs_confirmation: bool, has_heading: bool) -> bool {
+    !is_expanded && !needs_confirmation && has_heading
+}
+
+fn terminal_command_label<'a>(
+    title: Option<&str>,
+    reported_command: Option<&str>,
+    reported_label: Option<&'a Entity<Markdown>>,
+    tool_label: &'a Entity<Markdown>,
+) -> &'a Entity<Markdown> {
+    match reported_command {
+        Some(command) if title != Some(command) => reported_label.unwrap_or(tool_label),
+        _ => tool_label,
+    }
+}
+
 fn command_preview_text(command: &str) -> String {
     match command.split_once('\n') {
         Some((first, _)) => format!("{}…", strip_line_ending(first)),
@@ -10248,10 +10268,20 @@ impl ThreadView {
             .entry_view_state
             .read(cx)
             .is_tool_call_expanded(&tool_call.id);
+        let reported_command = terminal_data
+            .display_state()
+            .and_then(|state| state.reported_command());
+        let heading = terminal_heading(tool_call.title(), reported_command);
         let command_element = self.render_collapsible_command(
             header_group.clone(),
-            !is_expanded && !needs_confirmation,
-            tool_call.label.clone(),
+            !is_expanded && !needs_confirmation && heading.is_none(),
+            terminal_command_label(
+                tool_call.title(),
+                reported_command,
+                terminal_data.reported_command_label(),
+                &tool_call.label,
+            )
+            .clone(),
             None,
             window,
             cx,
@@ -10293,6 +10323,7 @@ impl ThreadView {
             working_dir,
             is_expanded,
         )
+        .heading(heading.map(SharedString::from))
         .rounded_corners(is_standalone, is_standalone && !has_content_below)
         .elapsed(time_elapsed)
         .running(!command_finished && !needs_confirmation)
@@ -10341,7 +10372,12 @@ impl ThreadView {
             header.sandbox_warning(self.sandbox_not_applied_warning(reason, cx))
         })
         .command_slot(command_element)
-        .show_command_in_row(!is_expanded && !needs_confirmation);
+        .show_command_in_row(!is_expanded && !needs_confirmation && heading.is_none())
+        .hide_command(hide_terminal_command(
+            is_expanded,
+            needs_confirmation,
+            heading.is_some(),
+        ));
 
         let terminal_content = terminal_view.filter(|_| is_expanded).map(|terminal_view| {
             let element = if terminal_view
@@ -15691,6 +15727,87 @@ fn strip_leading_command(text: &str, command_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_heading_distinguishes_description_from_command() {
+        assert_eq!(
+            super::terminal_heading(Some("Count files"), Some("ls")),
+            Some("Count files")
+        );
+        assert_eq!(super::terminal_heading(Some("ls"), Some("ls")), None);
+        assert_eq!(super::terminal_heading(Some("ls"), None), None);
+    }
+
+    #[test]
+    fn terminal_command_is_visible_during_confirmation() {
+        assert!(!super::hide_terminal_command(false, true, true));
+        assert!(super::hide_terminal_command(false, false, true));
+        assert!(!super::hide_terminal_command(true, false, true));
+    }
+
+    #[gpui::test]
+    fn terminal_command_uses_current_label_when_no_distinct_report(cx: &mut gpui::TestAppContext) {
+        let current = cx.new(|cx| Markdown::new_text("Updated title".into(), cx));
+        let reported = cx.new(|cx| Markdown::new_text("Updated title".into(), cx));
+        assert_eq!(
+            terminal_command_label(
+                Some("Updated title"),
+                Some("Updated title"),
+                Some(&reported),
+                &current
+            ),
+            &current
+        );
+        assert_eq!(
+            terminal_command_label(Some("Updated title"), None, None, &current),
+            &current
+        );
+        assert_eq!(
+            terminal_command_label(Some("Description"), Some("ls"), Some(&reported), &current),
+            &reported
+        );
+    }
+
+    #[gpui::test]
+    fn terminal_command_survives_missing_or_cleared_title(cx: &mut gpui::TestAppContext) {
+        let fallback = cx.new(|cx| Markdown::new_text("Tool call".into(), cx));
+        let reported = cx.new(|cx| Markdown::new_text("ls".into(), cx));
+        for title in [None, Some("ls"), None] {
+            let selected = terminal_command_label(title, Some("ls"), Some(&reported), &fallback);
+            assert_eq!(
+                selected,
+                if title.is_some() {
+                    &fallback
+                } else {
+                    &reported
+                }
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn terminal_approval_renders_command(cx: &mut gpui::TestAppContext) {
+        struct ApprovalHeader;
+        impl gpui::Render for ApprovalHeader {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                TerminalToolHeader::new("approval", "approval", "/project", false)
+                    .heading(Some("Count files".into()))
+                    .command_slot(
+                        div()
+                            .debug_selector(|| "approval-command".into())
+                            .child("ls -la"),
+                    )
+                    .hide_command(hide_terminal_command(false, true, true))
+            }
+        }
+        crate::test_support::init_test(cx);
+        let (_, cx) = cx.add_window_view(|_, _| ApprovalHeader);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("approval-command").is_some());
+    }
     use super::*;
     use acp_thread::MessageContent;
     use gpui::UpdateGlobal;
