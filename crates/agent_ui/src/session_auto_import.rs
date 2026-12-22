@@ -40,7 +40,7 @@ use db::{
     sqlez_macros::sql,
 };
 use fs::Fs;
-use futures::{FutureExt as _, future::Shared};
+use futures::{FutureExt as _, StreamExt as _, future::Shared};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EntityId, Global, SharedString, Subscription,
     Task, WeakEntity,
@@ -1245,6 +1245,7 @@ fn normalize_local_paths(paths: &PathList) -> PathList {
 
 struct SessionListing {
     sessions: Vec<AgentSessionInfo>,
+    main_paths: HashMap<PathBuf, PathBuf>,
     /// Whether every page was read, so that a session missing from the listing is
     /// gone from the agent.
     complete: bool,
@@ -1352,7 +1353,15 @@ fn plan_sync(
             Some(_) => work_dirs,
             None => normalize_local_paths(&work_dirs),
         };
-        let worktree_paths = WorktreePaths::from_folder_paths(&work_dirs);
+        let main_paths = PathList::new(
+            &work_dirs
+                .ordered_paths()
+                .map(|folder| listing.main_paths.get(folder).unwrap_or(folder).clone())
+                .collect::<Vec<_>>(),
+        );
+        let worktree_paths = WorktreePaths::from_path_lists(main_paths, work_dirs.clone())
+            .log_err()
+            .unwrap_or_else(|| WorktreePaths::from_folder_paths(&work_dirs));
         plan.known.push((
             session.session_id.clone(),
             KnownSession {
@@ -1446,7 +1455,56 @@ async fn watch_session_list(
                 break;
             }
             match listing {
-                Ok(listing) => {
+                Ok(mut listing) => {
+                    if remote_connection.is_none() {
+                        let Ok(folders) = this.read_with(cx, |this, cx| {
+                            let store = ThreadMetadataStore::global(cx);
+                            let store = store.read(cx);
+                            let threads = agent_threads(store, &source);
+                            let known = this.known_sessions.of(&source);
+                            let live_sessions = this.live_sessions(&source, cx);
+                            listing
+                                .sessions
+                                .iter()
+                                .filter(|session| {
+                                    !threads.contains_key(&session.session_id)
+                                        && !known.is_some_and(|known| {
+                                            known.contains_key(&session.session_id)
+                                        })
+                                        && !live_sessions.contains(&session.session_id)
+                                })
+                                .filter_map(|session| session.work_dirs.as_ref())
+                                .flat_map(|paths| {
+                                    normalize_local_paths(paths)
+                                        .ordered_paths()
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                })
+                                .collect::<HashSet<_>>()
+                        }) else {
+                            break;
+                        };
+                        if !folders.is_empty() {
+                            let fs = cx.update(|cx| <dyn Fs>::global(cx));
+                            listing.main_paths = cx.background_spawn(async move {
+                                futures::stream::iter(folders)
+                                    .map(|folder| {
+                                        let fs = fs.clone();
+                                        async move {
+                                            project::git_store::discover_root_repository_group_path(&folder, fs.as_ref())
+                                                .await.map(|main| (folder, main))
+                                        }
+                                    })
+                                    .buffer_unordered(16)
+                                    .filter_map(|result| async move { result })
+                                    .collect::<HashMap<_, _>>()
+                                    .await
+                            }).await;
+                            if !list.is_alive() {
+                                break;
+                            }
+                        }
+                    }
                     let synced = this.update(cx, |this, cx| {
                         this.sync_sessions(&source, remote_connection.as_ref(), &list, listing, cx)
                     });
@@ -1601,6 +1659,7 @@ async fn list_all_sessions(
             None => {
                 return Ok(SessionListing {
                     sessions,
+                    main_paths: HashMap::default(),
                     complete: true,
                     archive,
                 });
@@ -1612,6 +1671,7 @@ async fn list_all_sessions(
             Some(_) => {
                 return Ok(SessionListing {
                     sessions,
+                    main_paths: HashMap::default(),
                     complete: false,
                     archive,
                 });
@@ -2008,7 +2068,9 @@ mod tests {
     }
 
     fn init_test(cx: &mut TestAppContext) -> Entity<SessionAutoImport> {
+        let fs = fs::FakeFs::new(cx.executor());
         let auto_import = cx.update(|cx| {
+            <dyn Fs>::set_global(fs, cx);
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
             ThreadMetadataStore::init_global(cx);
@@ -2094,6 +2156,124 @@ mod tests {
         list.refresh(cx);
         assert!(db.list().unwrap()[0].title_override.is_none());
         assert!(thread("s1", cx).unwrap().title_override.is_none());
+    }
+
+    #[gpui::test]
+    async fn test_import_resolves_local_worktree_identity_without_changing_existing_rows(
+        cx: &mut TestAppContext,
+    ) {
+        let auto_import = init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(util::path!("/repo"), serde_json::json!({
+            ".git": {"worktrees": {"feature": {"commondir": "../../", "HEAD": "ref: refs/heads/feature"}}}
+        })).await;
+        fs.insert_tree(
+            util::path!("/checkout"),
+            serde_json::json!({
+                ".git": format!("gitdir: {}", util::path!("/repo/.git/worktrees/feature"))
+            }),
+        )
+        .await;
+        fs.insert_tree(util::path!("/plain"), serde_json::json!({}))
+            .await;
+        cx.update(|cx| <dyn Fs>::set_global(fs, cx));
+
+        let preserved = WorktreePaths::from_path_lists(
+            PathList::new(&[util::path!("/previous-main")]),
+            PathList::new(&[util::path!("/checkout")]),
+        )
+        .expect("existing paths");
+        update_store(cx, |store, cx| {
+            store.save(
+                ThreadMetadata {
+                    thread_id: ThreadId::new(),
+                    session_id: Some(acp::SessionId::new("existing")),
+                    agent_id: AgentId::new("gorynych"),
+                    title: None,
+                    title_override: None,
+                    updated_at: timestamp(0),
+                    created_at: None,
+                    interacted_at: None,
+                    worktree_paths: preserved.clone(),
+                    remote_connection: None,
+                    archived: false,
+                },
+                cx,
+            );
+        });
+        let mut multiple = session("multiple", "Multiple", util::path!("/plain"), 5);
+        multiple.work_dirs = Some(PathList::new(&[
+            util::path!("/plain"),
+            util::path!("/checkout"),
+            util::path!("/missing"),
+        ]));
+        let list = FakeSessionList::new(
+            true,
+            vec![
+                session("linked", "Linked", util::path!("/checkout"), 1),
+                session("plain", "Plain", util::path!("/plain"), 2),
+                session("missing", "Missing", util::path!("/missing"), 3),
+                session("existing", "Existing", util::path!("/checkout"), 4),
+                multiple,
+            ],
+        );
+        watch(&auto_import, &list, cx);
+        for (session_id, folder, main) in [
+            ("linked", util::path!("/checkout"), util::path!("/repo")),
+            ("plain", util::path!("/plain"), util::path!("/plain")),
+            ("missing", util::path!("/missing"), util::path!("/missing")),
+        ] {
+            let imported = thread(session_id, cx).expect("imported session");
+            assert_eq!(imported.folder_paths(), &PathList::new(&[folder]));
+            assert_eq!(imported.main_worktree_paths(), &PathList::new(&[main]));
+        }
+        assert_eq!(
+            thread("existing", cx)
+                .expect("existing session")
+                .worktree_paths,
+            preserved
+        );
+        let multiple = thread("multiple", cx).expect("multiple roots");
+        assert_eq!(
+            multiple
+                .worktree_paths
+                .ordered_pairs()
+                .map(|(main, folder)| (main.clone(), folder.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    PathBuf::from(util::path!("/plain")),
+                    PathBuf::from(util::path!("/plain"))
+                ),
+                (
+                    PathBuf::from(util::path!("/repo")),
+                    PathBuf::from(util::path!("/checkout"))
+                ),
+                (
+                    PathBuf::from(util::path!("/missing")),
+                    PathBuf::from(util::path!("/missing"))
+                ),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_remote_import_does_not_resolve_local_git_identity(cx: &mut TestAppContext) {
+        let auto_import = init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(util::path!("/repo"), serde_json::json!({".git": {"worktrees": {"feature": {"commondir": "../../", "HEAD": "ref: refs/heads/feature"}}}})).await;
+        fs.insert_tree(util::path!("/checkout"), serde_json::json!({".git": format!("gitdir: {}", util::path!("/repo/.git/worktrees/feature"))})).await;
+        cx.update(|cx| <dyn Fs>::set_global(fs, cx));
+        let list = FakeSessionList::new(
+            true,
+            vec![session("remote", "Remote", util::path!("/checkout"), 1)],
+        );
+        watch_remote(&mock_remote(7), &auto_import, &list, cx);
+        let imported = thread("remote", cx).expect("remote session");
+        assert_eq!(
+            imported.main_worktree_paths(),
+            &PathList::new(&[util::path!("/checkout")])
+        );
     }
 
     #[gpui::test]
@@ -2235,7 +2415,9 @@ mod tests {
 
     #[gpui::test]
     async fn test_threads_deleted_in_zed_are_not_imported_again(cx: &mut TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
         cx.update(|cx| {
+            <dyn Fs>::set_global(fs, cx);
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
             ThreadMetadataStore::init_global(cx);
@@ -2402,7 +2584,9 @@ mod tests {
 
     #[gpui::test]
     async fn test_known_sessions_are_kept_per_machine(cx: &mut TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
         cx.update(|cx| {
+            <dyn Fs>::set_global(fs, cx);
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
             ThreadMetadataStore::init_global(cx);
@@ -3090,7 +3274,9 @@ mod tests {
     async fn test_threads_restored_while_their_agent_is_away_reach_it_later(
         cx: &mut TestAppContext,
     ) {
+        let fs = fs::FakeFs::new(cx.executor());
         cx.update(|cx| {
+            <dyn Fs>::set_global(fs, cx);
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
             ThreadMetadataStore::init_global(cx);
@@ -3267,6 +3453,7 @@ mod tests {
                 None,
                 SessionListing {
                     sessions: vec![session("same", "Title", "/project", 1)],
+                    main_paths: HashMap::default(),
                     complete: true,
                     archive: false,
                 },
@@ -3293,6 +3480,7 @@ mod tests {
                     session("draft", "Draft", "/project", 1),
                     session("new", "New", "/project", 2),
                 ],
+                main_paths: HashMap::default(),
                 complete: true,
                 archive: false,
             },
@@ -3352,6 +3540,7 @@ mod tests {
                 None,
                 SessionListing {
                     sessions: Vec::new(),
+                    main_paths: HashMap::default(),
                     complete,
                     archive: false,
                 },
@@ -3417,6 +3606,7 @@ mod tests {
                     untimed_session,
                     session("new", "New", "/project", 7),
                 ],
+                main_paths: HashMap::default(),
                 complete: true,
                 archive: false,
             },

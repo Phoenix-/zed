@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 
 use agent_client_protocol::v2::schema as acp;
 use agent_ui::{
-    ThreadId, session_auto_import::SessionSource, thread_metadata_store::ThreadMetadataStore,
+    ThreadId,
+    session_auto_import::SessionSource,
+    thread_metadata_store::{ThreadMetadata, ThreadMetadataStore},
     thread_parent_store::ThreadParentStore,
 };
 use chrono::{DateTime, Utc};
@@ -17,7 +19,13 @@ use gpui::{AnyElement, App, Context, Pixels, SharedString, px};
 use project::AgentId;
 use ui::prelude::*;
 
-use crate::{DraftKind, ListEntry, Sidebar};
+use crate::{
+    DraftKind, ListEntry, SessionActivityStore, Sidebar, TerminalEntry, ThreadEntry,
+    ThreadEntryWorkspace, fuzzy_match_positions, workspace_path_list,
+};
+use gpui::Entity;
+use std::{path::PathBuf, sync::Arc};
+use workspace::{ProjectGroupKey, Workspace};
 
 const INDENT_PER_LEVEL: Pixels = px(12.);
 const MAX_PARENT_TITLE_LEN: usize = 32;
@@ -36,6 +44,7 @@ pub(crate) struct ThreadTreeRow {
 
 pub(crate) struct TreeNode {
     pub agent_id: Option<AgentId>,
+    pub host: Option<String>,
     pub service_id: Option<String>,
     pub session_id: Option<acp::SessionId>,
     pub parent_session_id: Option<acp::SessionId>,
@@ -67,6 +76,7 @@ fn resolve_parent(
         .iter()
         .copied()
         .filter(|candidate| *candidate != index)
+        .filter(|candidate| nodes[*candidate].host == node.host)
         .filter(
             |candidate| match (&node.service_id, &nodes[*candidate].service_id) {
                 (Some(child), Some(parent)) => child == parent,
@@ -98,36 +108,349 @@ fn resolved_parents(nodes: &[TreeNode]) -> Vec<Option<usize>> {
         .map(|index| resolve_parent(index, nodes, &index_by_session))
         .collect::<Vec<_>>();
 
-    // Agents shouldn't report cycles, but one must not hide its threads.
+    // A node is visited once, even for long chains. Break cycles without
+    // discarding any of their rows.
+    let mut state = vec![0u8; nodes.len()];
     for start in 0..nodes.len() {
-        let mut visited = HashSet::from([start]);
-        let mut current = start;
-        while let Some(parent) = parents[current] {
-            if !visited.insert(parent) {
-                parents[current] = None;
+        let mut chain = Vec::new();
+        let mut current = Some(start);
+        while let Some(index) = current {
+            if state[index] != 0 {
+                if state[index] == 1
+                    && let Some(last) = chain.last()
+                {
+                    parents[*last] = None;
+                }
                 break;
             }
-            current = parent;
+            state[index] = 1;
+            chain.push(index);
+            current = parents[index];
+        }
+        for index in chain {
+            state[index] = 2;
         }
     }
 
     parents
 }
 
-/// Membership must follow parents before search or collapse can hide those parents.
-pub(crate) fn root_indices(nodes: &[TreeNode]) -> Vec<usize> {
-    let parents = resolved_parents(nodes);
-    (0..nodes.len())
-        .map(|index| {
-            let mut root = index;
-            while let Some(parent) = parents[root] {
-                root = parent;
+pub(crate) fn nodes_for_threads(
+    threads: &[std::sync::Arc<crate::ThreadEntry>],
+    cx: &App,
+) -> Vec<TreeNode> {
+    let parent_store = ThreadParentStore::try_global(cx);
+    let groups = agent_ui::session_groups::SessionGroups::try_global(cx);
+    threads
+        .iter()
+        .map(|thread| {
+            let source = SessionSource::of_thread(&thread.metadata);
+            TreeNode {
+                agent_id: Some(thread.metadata.agent_id.clone()),
+                host: thread
+                    .metadata
+                    .remote_connection
+                    .as_ref()
+                    .map(remote::remote_connection_persistence_key),
+                service_id: groups
+                    .as_ref()
+                    .and_then(|store| store.read(cx).list_for_source(&source))
+                    .and_then(|list| list.service_id().map(str::to_owned)),
+                session_id: thread.metadata.session_id.clone(),
+                parent_session_id: thread.metadata.session_id.as_ref().and_then(|session_id| {
+                    parent_store
+                        .as_ref()?
+                        .read(cx)
+                        .parent_session_id(&source, session_id)
+                        .cloned()
+                }),
+                sort_time: Sidebar::thread_display_time(&thread.metadata),
+                collapsed: false,
             }
-            root
         })
         .collect()
 }
 
+/// Membership must follow parents before search or collapse can hide those parents.
+pub(crate) fn root_indices(nodes: &[TreeNode]) -> Vec<usize> {
+    let parents = resolved_parents(nodes);
+    let mut roots = vec![None; nodes.len()];
+    for start in 0..nodes.len() {
+        let mut chain = Vec::new();
+        let mut current = start;
+        while roots[current].is_none() {
+            chain.push(current);
+            if let Some(parent) = parents[current] {
+                current = parent;
+            } else {
+                roots[current] = Some(current);
+                break;
+            }
+        }
+        let root = roots[current].expect("acyclic parent chain has a root");
+        for index in chain {
+            roots[index] = Some(root);
+        }
+    }
+    roots
+        .into_iter()
+        .map(|root| root.expect("root computed"))
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DisplayPlacement {
+    pub destination: Option<usize>,
+    pub parent: Option<usize>,
+}
+
+/// Resolve ownership on the full graph: filtered nodes remain links, but only
+/// visible ancestors with an actual display slot can take ownership.
+pub(crate) fn display_placements(
+    nodes: &[TreeNode],
+    visible: &[bool],
+    slots: &[Option<usize>],
+) -> Vec<DisplayPlacement> {
+    let parents = resolved_parents(nodes);
+    let mut placements = vec![DisplayPlacement::default(); nodes.len()];
+    let mut nearest: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut done = vec![false; nodes.len()];
+    for start in 0..nodes.len() {
+        let mut chain = Vec::new();
+        let mut current = Some(start);
+        while let Some(index) = current {
+            if done[index] {
+                break;
+            }
+            chain.push(index);
+            current = parents[index];
+        }
+        while let Some(index) = chain.pop() {
+            let ancestor = parents[index].and_then(|parent| nearest[parent]);
+            if visible[index] {
+                let destination = ancestor
+                    .and_then(|parent| placements[parent].destination)
+                    .or(slots[index]);
+                placements[index] = DisplayPlacement {
+                    destination,
+                    parent: ancestor
+                        .filter(|parent| placements[*parent].destination == destination),
+                };
+                nearest[index] = if slots[index].is_some() {
+                    Some(index)
+                } else {
+                    ancestor
+                };
+            } else {
+                nearest[index] = ancestor;
+            }
+            done[index] = true;
+        }
+    }
+    placements
+}
+
+pub(crate) struct GroupRows {
+    pub key: ProjectGroupKey,
+    pub label: SharedString,
+    pub session_project_key: String,
+    pub is_collapsed: bool,
+    pub is_active: bool,
+    pub threads: Vec<Arc<ThreadEntry>>,
+    pub terminals: Vec<TerminalEntry>,
+}
+
+pub(crate) struct DisplayRows {
+    pub labels: HashMap<ThreadId, SharedString>,
+    pub parents: HashMap<ThreadId, acp::SessionId>,
+    pub roots: HashMap<ThreadId, Arc<ThreadEntry>>,
+}
+
+pub(crate) fn place_threads(
+    group_rows: &mut Vec<GroupRows>,
+    query: &str,
+    workspaces: &[Entity<Workspace>],
+    seen_thread_ids: &HashSet<ThreadId>,
+    path_detail_map: &HashMap<PathBuf, usize>,
+    current_thread_ids: &mut HashSet<ThreadId>,
+    current_session_ids: &mut HashSet<acp::SessionId>,
+    make_thread_entry: &impl Fn(ThreadMetadata, ThreadEntryWorkspace) -> Arc<ThreadEntry>,
+    cx: &App,
+) -> DisplayRows {
+    let mut visibility = Vec::new();
+    for group in group_rows.iter_mut() {
+        current_thread_ids.extend(group.threads.iter().map(|thread| thread.metadata.thread_id));
+        current_session_ids.extend(
+            group
+                .threads
+                .iter()
+                .filter_map(|thread| thread.metadata.session_id.clone()),
+        );
+        {
+            let workspace_matches =
+                query.is_empty() || fuzzy_match_positions(&query, &group.label).is_some();
+            for thread in &mut group.threads {
+                let thread = Arc::make_mut(thread);
+                thread.highlight_positions =
+                    fuzzy_match_positions(&query, thread.metadata.display_title().as_ref())
+                        .unwrap_or_default();
+                let mut worktree_matched = false;
+                for worktree in &mut thread.worktrees {
+                    if let Some(positions) = worktree
+                        .worktree_name
+                        .as_ref()
+                        .and_then(|name| fuzzy_match_positions(&query, name))
+                    {
+                        worktree.highlight_positions = positions;
+                        worktree_matched = true;
+                    }
+                }
+                visibility.push(
+                    workspace_matches || !thread.highlight_positions.is_empty() || worktree_matched,
+                );
+            }
+        }
+    }
+
+    let mut all_threads = group_rows
+        .iter()
+        .flat_map(|group| group.threads.iter().cloned())
+        .collect::<Vec<_>>();
+    let mut source_groups = group_rows
+        .iter()
+        .enumerate()
+        .flat_map(|(index, group)| std::iter::repeat_n(Some(index), group.threads.len()))
+        .collect::<Vec<_>>();
+    let mut source_labels = group_rows
+        .iter()
+        .flat_map(|group| std::iter::repeat_n(group.label.clone(), group.threads.len()))
+        .collect::<Vec<_>>();
+    let mut source_keys = group_rows
+        .iter()
+        .flat_map(|group| std::iter::repeat_n(group.key.clone(), group.threads.len()))
+        .collect::<Vec<_>>();
+    if let Some(parent_store) = ThreadParentStore::try_global(cx) {
+        let metadata_store = ThreadMetadataStore::global(cx);
+        for metadata in metadata_store.read(cx).entries() {
+            if metadata.archived
+                || metadata.is_draft()
+                || seen_thread_ids.contains(&metadata.thread_id)
+            {
+                continue;
+            }
+            let source = SessionSource::of_thread(metadata);
+            let Some(session_id) = metadata.session_id.as_ref() else {
+                continue;
+            };
+            let has_parent = parent_store
+                .read(cx)
+                .parent_session_id(&source, session_id)
+                .is_some();
+            let key = ProjectGroupKey::from_worktree_paths(
+                &metadata.worktree_paths,
+                metadata.remote_connection.clone(),
+            );
+            if key.path_list().is_empty() {
+                continue;
+            }
+            let label = key.display_name(&path_detail_map);
+            let workspace = workspaces
+                .iter()
+                .find(|workspace| {
+                    workspace_path_list(workspace, cx) == *metadata.folder_paths()
+                        && metadata.matches_remote_connection(
+                            workspace
+                                .read(cx)
+                                .project()
+                                .read(cx)
+                                .remote_connection_options(cx),
+                        )
+                })
+                .map(|workspace| ThreadEntryWorkspace::Open(workspace.clone()))
+                .unwrap_or_else(|| ThreadEntryWorkspace::Closed {
+                    folder_paths: metadata.folder_paths().clone(),
+                    project_group_key: key.clone(),
+                });
+            let mut thread = make_thread_entry(metadata.clone(), workspace);
+            if let Some(status) = SessionActivityStore::try_global(cx)
+                .and_then(|store| store.read(cx).status(&source, session_id))
+            {
+                Arc::make_mut(&mut thread).status = status;
+            }
+            let mut matches_query = query.is_empty();
+            if !query.is_empty() {
+                let row = Arc::make_mut(&mut thread);
+                row.highlight_positions =
+                    fuzzy_match_positions(&query, row.metadata.display_title().as_ref())
+                        .unwrap_or_default();
+                let mut worktree_matched = false;
+                for worktree in &mut row.worktrees {
+                    if let Some(positions) = worktree
+                        .worktree_name
+                        .as_ref()
+                        .and_then(|name| fuzzy_match_positions(&query, name))
+                    {
+                        worktree.highlight_positions = positions;
+                        worktree_matched = true;
+                    }
+                }
+                matches_query = fuzzy_match_positions(&query, &label).is_some()
+                    || !row.highlight_positions.is_empty()
+                    || worktree_matched;
+            }
+            all_threads.push(thread);
+            source_groups.push(None);
+            source_labels.push(label);
+            source_keys.push(key);
+            visibility.push(has_parent && matches_query);
+        }
+    }
+    let nodes = nodes_for_threads(&all_threads, cx);
+    let root_indices = root_indices(&nodes);
+    let roots = all_threads
+        .iter()
+        .enumerate()
+        .map(|(index, thread)| {
+            (
+                thread.metadata.thread_id,
+                all_threads[root_indices[index]].clone(),
+            )
+        })
+        .collect();
+    let placements = display_placements(&nodes, &visibility, &source_groups);
+    for group in group_rows.iter_mut() {
+        group.threads.clear();
+    }
+    let mut display_origin_labels = HashMap::new();
+    let mut display_parents = HashMap::new();
+    for (index, thread) in all_threads.into_iter().enumerate() {
+        if !visibility[index] {
+            continue;
+        }
+        let Some(destination) = placements[index].destination else {
+            continue;
+        };
+        if source_keys[index] != group_rows[destination].key {
+            display_origin_labels.insert(thread.metadata.thread_id, source_labels[index].clone());
+        }
+        if let Some(parent) = placements[index].parent
+            && let Some(parent_session) = nodes[parent].session_id.clone()
+        {
+            display_parents.insert(thread.metadata.thread_id, parent_session);
+        }
+        current_thread_ids.insert(thread.metadata.thread_id);
+        if let Some(session_id) = &thread.metadata.session_id {
+            current_session_ids.insert(session_id.clone());
+        }
+        group_rows[destination].threads.push(thread);
+    }
+
+    DisplayRows {
+        labels: display_origin_labels,
+        parents: display_parents,
+        roots,
+    }
+}
 pub(crate) fn arrange(nodes: &[TreeNode]) -> Vec<TreePlacement> {
     let parents = resolved_parents(nodes);
     let mut children = vec![Vec::new(); nodes.len()];
@@ -139,9 +462,17 @@ pub(crate) fn arrange(nodes: &[TreeNode]) -> Vec<TreePlacement> {
         }
     }
 
-    let mut subtree_times = vec![None; nodes.len()];
-    for index in 0..nodes.len() {
-        subtree_time(index, nodes, &children, &mut subtree_times);
+    let mut subtree_times = nodes.iter().map(|node| node.sort_time).collect::<Vec<_>>();
+    let mut stack = roots.clone();
+    let mut order = Vec::with_capacity(nodes.len());
+    while let Some(index) = stack.pop() {
+        order.push(index);
+        stack.extend(children[index].iter().copied());
+    }
+    for index in order.into_iter().rev() {
+        if let Some(parent) = parents[index] {
+            subtree_times[parent] = subtree_times[parent].max(subtree_times[index]);
+        }
     }
     let by_recency = |a: &usize, b: &usize| {
         subtree_times[*b]
@@ -180,23 +511,6 @@ pub(crate) fn arrange(nodes: &[TreeNode]) -> Vec<TreePlacement> {
     placements
 }
 
-fn subtree_time(
-    index: usize,
-    nodes: &[TreeNode],
-    children: &[Vec<usize>],
-    subtree_times: &mut Vec<Option<DateTime<Utc>>>,
-) -> DateTime<Utc> {
-    if let Some(time) = subtree_times[index] {
-        return time;
-    }
-    let mut time = nodes[index].sort_time;
-    for child in &children[index] {
-        time = time.max(subtree_time(*child, nodes, children, subtree_times));
-    }
-    subtree_times[index] = Some(time);
-    time
-}
-
 /// Nests the rows of one project group, pushed to `entries` from `group_start`
 /// on, and records how each thread sits in the tree.
 pub(crate) fn nest_group_rows(
@@ -204,6 +518,7 @@ pub(crate) fn nest_group_rows(
     group_start: usize,
     collapsed_threads: &HashSet<ThreadId>,
     tree_rows: &mut HashMap<ThreadId, ThreadTreeRow>,
+    display_parents: &HashMap<ThreadId, acp::SessionId>,
     cx: &App,
 ) {
     let Some(parent_store) = ThreadParentStore::try_global(cx) else {
@@ -237,6 +552,11 @@ pub(crate) fn nest_group_rows(
         .map(|entry| match entry {
             ListEntry::Thread(thread) => TreeNode {
                 agent_id: Some(thread.metadata.agent_id.clone()),
+                host: thread
+                    .metadata
+                    .remote_connection
+                    .as_ref()
+                    .map(remote::remote_connection_persistence_key),
                 service_id: agent_ui::session_groups::SessionGroups::try_global(cx)
                     .and_then(|store| {
                         store
@@ -245,7 +565,10 @@ pub(crate) fn nest_group_rows(
                     })
                     .and_then(|list| list.service_id().map(str::to_owned)),
                 session_id: thread.metadata.session_id.clone(),
-                parent_session_id: parent_of(entry),
+                parent_session_id: display_parents
+                    .get(&thread.metadata.thread_id)
+                    .cloned()
+                    .or_else(|| parent_of(entry)),
                 sort_time: if thread.draft == Some(DraftKind::Empty) {
                     DateTime::<Utc>::MAX_UTC
                 } else {
@@ -255,6 +578,7 @@ pub(crate) fn nest_group_rows(
             },
             ListEntry::Terminal(terminal) => TreeNode {
                 agent_id: None,
+                host: None,
                 service_id: None,
                 session_id: None,
                 parent_session_id: None,
@@ -263,6 +587,7 @@ pub(crate) fn nest_group_rows(
             },
             ListEntry::ProjectHeader { .. } | ListEntry::SessionGroupHeader { .. } => TreeNode {
                 agent_id: None,
+                host: None,
                 service_id: None,
                 session_id: None,
                 parent_session_id: None,
@@ -288,13 +613,7 @@ pub(crate) fn nest_group_rows(
                 .detached
                 .then(|| nodes[placement.index].parent_session_id.as_ref())
                 .flatten()
-                .map(|parent| {
-                    parent_hint(parent_title(
-                        metadata_store,
-                        &thread.metadata.agent_id,
-                        parent,
-                    ))
-                });
+                .map(|parent| parent_hint(parent_title(metadata_store, &thread.metadata, parent)));
             if in_tree_group || parent_hint.is_some() {
                 tree_rows.insert(
                     thread.metadata.thread_id,
@@ -316,16 +635,17 @@ pub(crate) fn nest_group_rows(
 /// and returns its title and whether it is archived.
 fn parent_title(
     metadata_store: &ThreadMetadataStore,
-    agent_id: &AgentId,
+    child: &ThreadMetadata,
     parent_session_id: &acp::SessionId,
 ) -> Option<(SharedString, bool)> {
     let candidates = metadata_store
         .entries()
         .filter(|thread| thread.session_id.as_ref() == Some(parent_session_id))
+        .filter(|thread| thread.matches_remote_connection(child.remote_connection.as_ref()))
         .collect::<Vec<_>>();
     candidates
         .iter()
-        .find(|thread| &thread.agent_id == agent_id)
+        .find(|thread| thread.agent_id == child.agent_id)
         .or(match candidates.as_slice() {
             [only] => Some(only),
             _ => None,
@@ -334,11 +654,15 @@ fn parent_title(
 }
 
 /// Whether two entries, from different builds of the list, show the same row.
-fn is_same_row(a: &ListEntry, b: &ListEntry) -> bool {
+pub(crate) fn is_same_row(a: &ListEntry, b: &ListEntry) -> bool {
     match (a, b) {
         (ListEntry::ProjectHeader { key: a, .. }, ListEntry::ProjectHeader { key: b, .. }) => {
             a == b
         }
+        (
+            ListEntry::SessionGroupHeader { key: a, .. },
+            ListEntry::SessionGroupHeader { key: b, .. },
+        ) => a == b,
         (ListEntry::Thread(a), ListEntry::Thread(b)) => {
             a.metadata.thread_id == b.metadata.thread_id
         }
@@ -497,6 +821,7 @@ mod tests {
     fn agent_node(agent: &str, session: &str, parent: Option<&str>, minute: u32) -> TreeNode {
         TreeNode {
             agent_id: Some(AgentId::new(agent)),
+            host: None,
             service_id: None,
             session_id: Some(acp::SessionId::new(session)),
             parent_session_id: parent.map(acp::SessionId::new),
@@ -567,6 +892,96 @@ mod tests {
         let mut parent = agent_node("coordinator", "parent", None, 10);
         parent.service_id = Some("service-b".into());
         assert_eq!(root_indices(&[child, parent]), [0, 1]);
+    }
+
+    #[test]
+    fn test_parent_from_another_host_does_not_attach() {
+        let mut child = node("child", Some("parent"), 20);
+        child.host = Some("remote-a".into());
+        let mut parent = node("parent", None, 10);
+        parent.host = Some("remote-b".into());
+        assert_eq!(root_indices(&[child, parent]), [0, 1]);
+    }
+
+    #[test]
+    fn test_display_placements_skip_filtered_and_unslotted_ancestors() {
+        let nodes = vec![
+            node("a", None, 1),
+            node("b", Some("a"), 2),
+            node("c", Some("b"), 3),
+        ];
+        let placements =
+            display_placements(&nodes, &[true, false, true], &[Some(0), Some(1), Some(2)]);
+        assert_eq!(
+            placements[2],
+            DisplayPlacement {
+                destination: Some(0),
+                parent: Some(0),
+            }
+        );
+
+        let placements = display_placements(&nodes, &[true, true, true], &[None, Some(1), Some(2)]);
+        assert_eq!(
+            placements[1],
+            DisplayPlacement {
+                destination: Some(1),
+                parent: None,
+            }
+        );
+        assert_eq!(
+            placements[2],
+            DisplayPlacement {
+                destination: Some(1),
+                parent: Some(1),
+            }
+        );
+
+        let placements = display_placements(&nodes, &[true, true, true], &[Some(0), None, Some(2)]);
+        assert_eq!(placements[1].parent, Some(0));
+        assert_eq!(placements[2].parent, Some(0));
+        assert_eq!(placements[2].destination, Some(0));
+
+        let placements = display_placements(&nodes, &[true, false, true], &[None, None, None]);
+        assert_eq!(placements[2].destination, None);
+
+        let placements = display_placements(&nodes, &[false, true, false], &[None, None, Some(2)]);
+        assert_eq!(
+            placements[1],
+            DisplayPlacement {
+                destination: None,
+                parent: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_long_parent_chains_have_linear_resolution() {
+        let nodes = (0usize..10000)
+            .map(|index| {
+                let session = format!("s{index}");
+                let parent = index.checked_sub(1).map(|parent| format!("s{parent}"));
+                TreeNode {
+                    agent_id: Some(AgentId::new("agent")),
+                    host: None,
+                    service_id: None,
+                    session_id: Some(acp::SessionId::new(session)),
+                    parent_session_id: parent.map(acp::SessionId::new),
+                    sort_time: Utc::now(),
+                    collapsed: false,
+                }
+            })
+            .collect::<Vec<_>>();
+        let roots = root_indices(&nodes);
+        assert!(roots.iter().all(|root| *root == 0));
+        assert_eq!(arrange(&nodes).len(), nodes.len());
+        let slots = vec![Some(0); nodes.len()];
+        let placements = display_placements(&nodes, &vec![true; nodes.len()], &slots);
+        assert_eq!(
+            placements
+                .last()
+                .and_then(|placement| placement.destination),
+            Some(0)
+        );
     }
 
     #[test]
