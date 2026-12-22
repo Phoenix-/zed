@@ -84,6 +84,7 @@ pub struct AcpConnection {
     auth_methods: Vec<acp_v2::AuthMethod>,
     auth_status: Option<Rc<ConnectionAuthStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
+    steering_supported: bool,
     agent_capabilities: acp::AgentCapabilities,
     /// Whether Zed advertised the subagents capability on this connection.
     accepts_subagent_updates: bool,
@@ -774,6 +775,7 @@ impl AcpConnection {
             agent_version,
             sessions,
             pending_sessions: RefCell::new(HashMap::default()),
+            steering_supported: super::steering::advertised(response.meta.as_ref()),
             agent_capabilities: response.agent_capabilities,
             accepts_subagent_updates,
             request_elicitations,
@@ -824,6 +826,7 @@ impl AcpConnection {
             auth_methods: vec![],
             auth_status: None,
             agent_server_store,
+            steering_supported: false,
             agent_capabilities,
             accepts_subagent_updates,
             request_elicitations,
@@ -1801,6 +1804,36 @@ impl AgentConnection for AcpConnection {
 
     fn validate_prompt_content(&self, content: &[acp_v2::ContentBlock]) -> Result<()> {
         acp_thread::content::validate_prompt_content_for_v1(content)
+    }
+
+    fn supports_steering(&self, session_id: &acp_v2::SessionId, _cx: &App) -> bool {
+        self.steering_supported
+            && self
+                .sessions
+                .borrow()
+                .get(session_id)
+                .is_some_and(|session| session.subagent_root.is_none())
+    }
+
+    fn steer(
+        &self,
+        session_id: &acp_v2::SessionId,
+        content: Vec<acp_v2::ContentBlock>,
+        cx: &App,
+    ) -> Task<Result<acp_thread::SteeringOutcome, acp_thread::SteeringError>> {
+        if !self.supports_steering(session_id, cx) {
+            return Task::ready(Err(acp_thread::SteeringError::Refused(anyhow!(
+                "This session does not support steering"
+            ))));
+        }
+        let request = match super::steering::request(session_id, content) {
+            Ok(request) => request,
+            Err(error) => return Task::ready(Err(acp_thread::SteeringError::Refused(error))),
+        };
+        let connection = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            super::steering::response(connection.send_request(request).block_task().await)
+        })
     }
 
     fn prompt(

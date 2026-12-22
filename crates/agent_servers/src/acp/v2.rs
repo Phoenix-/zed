@@ -1754,6 +1754,47 @@ impl AgentConnection for AcpV2Connection {
         Self::observe_close(task, Some(thread), cx)
     }
 
+    fn supports_steering(&self, session_id: &acp::SessionId, _cx: &App) -> bool {
+        super::steering::advertised(self.initialize_response.meta.as_ref())
+            && self
+                .session_owners
+                .borrow()
+                .get(session_id)
+                .is_some_and(|owner| {
+                    owner.initialization.is_none()
+                        && owner.closing.is_none()
+                        && owner.thread.upgrade().is_some()
+                })
+    }
+
+    fn steer(
+        &self,
+        session_id: &acp::SessionId,
+        content: Vec<acp::ContentBlock>,
+        cx: &App,
+    ) -> Task<Result<acp_thread::SteeringOutcome, acp_thread::SteeringError>> {
+        if !self.supports_steering(session_id, cx) {
+            return Task::ready(Err(acp_thread::SteeringError::Refused(anyhow!(
+                "This session does not support steering"
+            ))));
+        }
+        let request = match super::steering::request(session_id, content) {
+            Ok(request) => request,
+            Err(error) => return Task::ready(Err(acp_thread::SteeringError::Refused(error))),
+        };
+        let connection = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            super::steering::response(connection.send_request(request).block_task().await).map(
+                |outcome| match outcome {
+                    acp_thread::SteeringOutcome::Injected => {
+                        acp_thread::SteeringOutcome::InjectedWithEcho
+                    }
+                    other => other,
+                },
+            )
+        })
+    }
+
     fn receipt_submissions(
         &self,
         session_id: &acp::SessionId,

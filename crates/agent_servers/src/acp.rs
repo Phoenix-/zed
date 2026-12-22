@@ -2,6 +2,7 @@ mod auth_status;
 mod debug_log;
 mod runtime;
 mod session_updates;
+mod steering;
 mod terminal_updates;
 mod transport;
 mod v1;
