@@ -52,6 +52,7 @@ pub struct ThreadItem {
     notified: bool,
     status: AgentThreadStatus,
     selected: bool,
+    compact: bool,
     focused: bool,
     hovered: bool,
     rounded: bool,
@@ -87,6 +88,7 @@ impl ThreadItem {
             notified: false,
             status: AgentThreadStatus::default(),
             selected: false,
+            compact: false,
             focused: false,
             hovered: false,
             rounded: false,
@@ -174,6 +176,11 @@ impl ThreadItem {
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
         self
     }
 
@@ -379,7 +386,7 @@ impl RenderOnce for ThreadItem {
         } else if self.title_generating {
             Label::new(title)
                 .color(Color::Muted)
-                .when(!opaque_window, |label| label.truncate())
+                .when(!opaque_window || self.compact, |label| label.truncate())
                 .with_animation(
                     "generating-title",
                     Animation::new(Duration::from_secs(2))
@@ -391,12 +398,12 @@ impl RenderOnce for ThreadItem {
         } else if highlight_positions.is_empty() {
             Label::new(title)
                 .when_some(self.title_label_color, |label, color| label.color(color))
-                .when(!opaque_window, |label| label.truncate())
+                .when(!opaque_window || self.compact, |label| label.truncate())
                 .into_any_element()
         } else {
             HighlightedLabel::new(title, highlight_positions)
                 .when_some(self.title_label_color, |label, color| label.color(color))
-                .when(!opaque_window, |label| label.truncate())
+                .when(!opaque_window || self.compact, |label| label.truncate())
                 .into_any_element()
         };
 
@@ -423,7 +430,12 @@ impl RenderOnce for ThreadItem {
         let has_project_paths = project_paths.is_some();
         let has_timestamp = !self.timestamp.is_empty();
         let timestamp = self.timestamp;
-        let metadata_leading_slot = self.metadata_leading_slot;
+        let mut metadata_leading_slot = self.metadata_leading_slot;
+        let compact_icon = if self.compact && self.hovered {
+            metadata_leading_slot.take().unwrap_or(icon)
+        } else {
+            icon
+        };
 
         let show_tooltip = matches!(
             self.status,
@@ -477,18 +489,43 @@ impl RenderOnce for ThreadItem {
                             .min_w_0()
                             .flex_1()
                             .gap_1p5()
-                            .child(icon)
+                            .child(compact_icon)
                             .child(title_label),
                     )
-                    .when(self.is_truncated && opaque_window, |this| {
-                        this.child(gradient_overlay)
-                    })
+                    .when(
+                        self.is_truncated && opaque_window && !self.compact,
+                        |this| this.child(gradient_overlay),
+                    )
+                    .when(
+                        self.compact && !(self.hovered && self.action_slot.is_some()),
+                        |this| {
+                            this.child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_1()
+                                    .when(has_diff_stats, |this| {
+                                        this.child(DiffStat::new(
+                                            diff_stat_id.clone(),
+                                            added_count,
+                                            removed_count,
+                                        ))
+                                    })
+                                    .when(has_timestamp, |this| {
+                                        this.child(
+                                            Label::new(timestamp.clone())
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
                     .when(self.hovered, |this| {
                         this.when_some(self.action_slot, |this, slot| {
                             this.child(
                                 h_flex()
                                     .relative()
-                                    .when(opaque_window, |this| {
+                                    .when(opaque_window && !self.compact, |this| {
                                         this.child(
                                             GradientFade::new(base_bg, hover_bg, active_bg)
                                                 .width(px(120.0))
@@ -509,7 +546,7 @@ impl RenderOnce for ThreadItem {
                         })
                     }),
             )
-            .when(has_metadata, |this| {
+            .when(has_metadata && !self.compact, |this| {
                 this.child(
                     h_flex()
                         .gap_1p5()
@@ -686,6 +723,18 @@ impl Component for ThreadItem {
         };
 
         let thread_item_examples = vec![
+            single_example(
+                "Compact",
+                container()
+                    .child(
+                        ThreadItem::new("compact", "A compact session with a long title")
+                            .compact(true)
+                            .timestamp("15m")
+                            .added(10)
+                            .removed(3),
+                    )
+                    .into_any_element(),
+            ),
             single_example(
                 "Default",
                 container()
