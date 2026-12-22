@@ -3284,6 +3284,10 @@ impl Project {
         cx.spawn(async move |this, cx| {
             let (worktree, relative_path) = worktree_task.await?;
             this.update(cx, |this, cx| {
+                crate::worktree_store::trace_worktree_source(
+                    worktree.read(cx).id(),
+                    "open_local_buffer",
+                );
                 this.open_buffer((worktree.read(cx).id(), relative_path), cx)
             })?
             .await

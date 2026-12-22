@@ -211,6 +211,11 @@ fn log_worktree_diagnostics(
             loading_worktrees,
             total_entries,
             visible_entries,
+            hidden_files,
+            hidden_directories,
+            hidden_unknown,
+            hidden_entries,
+            largest_hidden_entries,
             largest_worktree,
         } = worktree_store.read(cx).diagnostics(cx);
         aggregate.worktree_slots += worktree_slots;
@@ -221,6 +226,12 @@ fn log_worktree_diagnostics(
         aggregate.loading_worktrees += loading_worktrees;
         aggregate.total_entries += total_entries;
         aggregate.visible_entries += visible_entries;
+        aggregate.hidden_files += hidden_files;
+        aggregate.hidden_directories += hidden_directories;
+        aggregate.hidden_unknown += hidden_unknown;
+        aggregate.hidden_entries += hidden_entries;
+        aggregate.largest_hidden_entries =
+            aggregate.largest_hidden_entries.max(largest_hidden_entries);
 
         if let Some(largest_worktree) = largest_worktree
             && aggregate
@@ -241,17 +252,22 @@ fn log_worktree_diagnostics(
         loading_worktrees,
         total_entries,
         visible_entries,
+        hidden_files,
+        hidden_directories,
+        hidden_unknown,
+        hidden_entries,
+        largest_hidden_entries,
         largest_worktree,
     } = aggregate;
     match largest_worktree {
         Some(largest_worktree) => log::info!(
-            "worktree diagnostics: projects {project_count}, orphaned projects {orphaned_project_count}, stores {store_count}, slots {worktree_slots}, live {live_worktrees}, visible {visible_worktrees}, strong {strong_handles}, dead weak {dead_weak_handles}, loading {loading_worktrees}, entries {total_entries}, visible entries {visible_entries}, largest {} ({} entries, {} visible)",
+            "worktree diagnostics: projects {project_count}, orphaned projects {orphaned_project_count}, stores {store_count}, slots {worktree_slots}, live {live_worktrees}, visible {visible_worktrees}, strong {strong_handles}, dead weak {dead_weak_handles}, loading {loading_worktrees}, entries {total_entries}, visible entries {visible_entries}, largest {} ({} entries, {} visible), hidden roots files {hidden_files} directories {hidden_directories} unknown {hidden_unknown}, hidden entries {hidden_entries}, largest hidden {largest_hidden_entries}",
             largest_worktree.path.display(),
             largest_worktree.entries,
             largest_worktree.visible_entries,
         ),
         None => log::info!(
-            "worktree diagnostics: projects {project_count}, orphaned projects {orphaned_project_count}, stores {store_count}, slots {worktree_slots}, live {live_worktrees}, visible {visible_worktrees}, strong {strong_handles}, dead weak {dead_weak_handles}, loading {loading_worktrees}, entries {total_entries}, visible entries {visible_entries}, largest none",
+            "worktree diagnostics: projects {project_count}, orphaned projects {orphaned_project_count}, stores {store_count}, slots {worktree_slots}, live {live_worktrees}, visible {visible_worktrees}, strong {strong_handles}, dead weak {dead_weak_handles}, loading {loading_worktrees}, entries {total_entries}, visible entries {visible_entries}, largest none, hidden roots files {hidden_files} directories {hidden_directories} unknown {hidden_unknown}, hidden entries {hidden_entries}, largest hidden {largest_hidden_entries}",
         ),
     }
 }
