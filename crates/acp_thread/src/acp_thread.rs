@@ -6,9 +6,11 @@ mod connection;
 pub mod content;
 mod diff;
 pub mod elicitation;
+pub mod interactivity;
 mod mention;
 pub mod notices;
 pub mod prompt_capabilities;
+pub mod session_state;
 pub mod subagents;
 mod submission;
 mod terminal;
@@ -39,6 +41,7 @@ use project::lsp_store::{FormatTrigger, LspFormatTarget};
 use project::{AgentLocation, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::to_string_pretty;
+pub use session_state::*;
 use settings::{Settings, SettingsStore};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -1538,7 +1541,7 @@ impl ToolCall {
             sandbox_fallback_authorization_details,
             sandbox_not_applied,
         };
-        result.update_raw_output_content(&language_registry, cx);
+        result.update_output_content(&language_registry, cx);
         Ok(result)
     }
 
@@ -1664,7 +1667,8 @@ impl ToolCall {
             self.advertises_cancel =
                 capabilities.is_some_and(|capabilities| capabilities.cancel.is_some());
         }
-        let output_changed = !content.is_undefined() || !raw_output.is_undefined();
+        let output_changed =
+            !content.is_undefined() || !raw_output.is_undefined() || !kind.is_undefined();
         // Completion remains authoritative even when output cannot be displayed;
         // otherwise a finished tool could leave its permission request waiting.
         self.apply_reported_status(status);
@@ -1818,7 +1822,7 @@ impl ToolCall {
             self.raw_output = raw_output.take();
         }
         if output_changed {
-            self.update_raw_output_content(&language_registry, cx);
+            self.update_output_content(&language_registry, cx);
         }
         Ok(())
     }
@@ -1848,31 +1852,50 @@ impl ToolCall {
                 cx,
             )),
         }
-        self.update_raw_output_content(language_registry, cx);
+        self.update_output_content(language_registry, cx);
     }
 
-    fn update_raw_output_content(
-        &mut self,
-        language_registry: &Arc<LanguageRegistry>,
-        cx: &mut App,
-    ) {
+    fn update_output_content(&mut self, language_registry: &Arc<LanguageRegistry>, cx: &mut App) {
+        let command_output = self.kind() == &acp_v2::ToolKind::Execute;
         if !self.structured_content.is_empty() {
             self.raw_output_content = None;
+            for content in &self.structured_content {
+                if let ToolCallContent::ContentBlock { block, .. } = content
+                    && let Some(acp_v2::ContentBlock::Text(_)) = &block.source
+                    && let Some(markdown) = block.markdown()
+                {
+                    markdown.update(cx, |markdown, cx| {
+                        markdown.set_parse_links_only(command_output, cx);
+                    });
+                }
+            }
             return;
         }
         let Some(text) = self.raw_output.as_ref().and_then(raw_output_text) else {
             self.raw_output_content = None;
             return;
         };
+        let parse_links_only = command_output
+            && self
+                .raw_output
+                .as_ref()
+                .is_some_and(|value| value.is_string());
         if let Some(markdown) = self
             .raw_output_content
             .as_deref()
             .and_then(ToolCallContent::markdown)
         {
+            markdown.update(cx, |markdown, cx| {
+                markdown.set_parse_links_only(parse_links_only, cx);
+            });
             update_markdown_in_place(markdown, &text, cx);
         } else {
-            let markdown =
-                cx.new(|cx| Markdown::new_deferred(text, Some(language_registry.clone()), cx));
+            let markdown = cx.new(|cx| {
+                let mut markdown =
+                    Markdown::new_deferred(text, Some(language_registry.clone()), cx);
+                markdown.set_parse_links_only(parse_links_only, cx);
+                markdown
+            });
             self.raw_output_content = Some(Box::new(ToolCallContent::ContentBlock {
                 block: ContentBlock::from_markdown(markdown),
                 meta: None,
@@ -3877,7 +3900,10 @@ pub struct AcpThread {
     /// Set when this session is an ACP subagent announced by its parent.
     subagent_association: Option<subagents::SubagentAssociation>,
     provisional_title: Option<SharedString>,
+    /// Whether the user may write in this session, as its agent reports it.
+    interactivity: interactivity::SessionInteractivity,
     entries: Vec<AgentThreadEntry>,
+    session_was_bound: bool,
     // Notices stay with the live session, but never enter conversation history or exports.
     notices: Vec<(usize, acp_v2::Notice)>,
     next_notice_id: usize,
@@ -3895,6 +3921,13 @@ pub struct AcpThread {
     submissions: SessionSubmissions,
     activity: SessionActivity,
     received_session_state: bool,
+    /// Whether this session's activity comes from the agent's session-state
+    /// extension rather than from Zed's own prompt turns.
+    reported_activity: bool,
+    session_state: SessionStateReconciler,
+    reported_background: Option<Vec<serde_json::Value>>,
+    reported_background_known: Option<Vec<serde_json::Value>>,
+
     /// Each idle state a subagent reported, with how many entries it had then. The subagent
     /// reports one state for all its work, so this is what shows the outcome of an earlier
     /// message to it after it has received later ones.
@@ -4243,6 +4276,7 @@ impl AcpThread {
             action_log,
             shared_buffers: Default::default(),
             entries: Default::default(),
+            session_was_bound: false,
             notices: Vec::new(),
             next_notice_id: 0,
             elicitations: ElicitationStore::default(),
@@ -4253,6 +4287,7 @@ impl AcpThread {
             visible_plan: None,
             plan_change_count: 0,
             provisional_title: None,
+            interactivity: interactivity::SessionInteractivity::default(),
             project,
             running_turn: None,
             turn_id: 0,
@@ -4263,6 +4298,11 @@ impl AcpThread {
             ),
             activity: SessionActivity::default(),
             received_session_state: false,
+            reported_activity: false,
+            session_state: SessionStateReconciler::default(),
+            reported_background: None,
+            reported_background_known: None,
+
             subagent_outcomes: Vec::new(),
             reported_usage: None,
             connection,
@@ -4363,7 +4403,11 @@ impl AcpThread {
     }
 
     pub fn is_draft_thread(&self) -> bool {
-        self.entries().is_empty()
+        !self.session_was_bound && self.entries().is_empty()
+    }
+
+    pub fn mark_session_bound(&mut self) {
+        self.session_was_bound = true;
     }
 
     pub fn draft_prompt(&self) -> Option<&[acp_v2::ContentBlock]> {
@@ -4507,7 +4551,49 @@ impl AcpThread {
 
     /// Gates editing user messages and rewinding the thread to them.
     pub fn can_rewind_to(&self, client_id: Option<&ClientUserMessageId>, cx: &App) -> bool {
-        client_id.is_some() && self.parent_session_id.is_none() && self.supports_truncate(cx)
+        client_id.is_some()
+            && self.parent_session_id.is_none()
+            && !self.interactivity.is_read_only()
+            && self.supports_truncate(cx)
+    }
+
+    pub fn interactivity(&self) -> &interactivity::SessionInteractivity {
+        &self.interactivity
+    }
+
+    /// Sets whether the user may write in this session, as its agent reports it.
+    pub fn set_interactivity(
+        &mut self,
+        interactivity: interactivity::SessionInteractivity,
+        cx: &mut Context<Self>,
+    ) {
+        if self.interactivity == interactivity {
+            return;
+        }
+        self.interactivity = interactivity;
+        // Whether past prompts can be edited and sent again follows it.
+        let user_messages = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| matches!(entry, AgentThreadEntry::UserMessage(_)))
+            .map(|(ix, _)| ix)
+            .collect::<Vec<_>>();
+        for ix in user_messages {
+            cx.emit(AcpThreadEvent::EntryUpdated(ix));
+        }
+        cx.notify();
+    }
+
+    /// The agent refuses prompts to a read-only session, so they aren't sent.
+    fn read_only_error(&self) -> Option<anyhow::Error> {
+        let interactivity::SessionInteractivity::ReadOnly { reason } = &self.interactivity else {
+            return None;
+        };
+        Some(match reason {
+            Some(reason) => anyhow!("{reason}"),
+            None => anyhow!("This thread is read-only"),
+        })
     }
 
     pub fn work_dirs(&self) -> Option<&PathList> {
@@ -4569,10 +4655,112 @@ impl AcpThread {
     /// Whether the agent reports this session's foreground state, rather than Zed
     /// deriving it from its own prompt turns.
     pub fn uses_reported_activity(&self) -> bool {
-        !matches!(
-            self.submissions.transport(),
-            SubmissionTransport::Completion
-        )
+        self.reported_activity
+            || !matches!(
+                self.submissions.transport(),
+                SubmissionTransport::Completion
+            )
+    }
+
+    /// Switches this session from prompt-derived activity to the agent's
+    /// session-state extension. Until the first snapshot arrives, activity is
+    /// unconfirmed rather than the idle default of a new session.
+    pub fn enable_reported_activity(&mut self, cx: &mut Context<Self>) {
+        if self.reported_activity {
+            return;
+        }
+        self.reported_activity = true;
+        self.session_state.reset();
+        let previous = self.foreground_activity();
+        let background_changed = self.reported_background.take().is_some()
+            | self.reported_background_known.take().is_some();
+        self.activity.mark_unconfirmed();
+        if background_changed || previous != self.foreground_activity() {
+            cx.emit(AcpThreadEvent::StatusChanged);
+        }
+        cx.notify();
+    }
+
+    /// Applies a live notification snapshot. A new epoch replaces the previous one;
+    /// snapshots from retired epochs are ignored.
+    pub fn apply_live_session_state(
+        &mut self,
+        snapshot: SessionStateSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Result<bool> {
+        self.apply_reconciled_session_state(snapshot, true, cx)
+    }
+
+    /// Applies a snapshot from a list or open response. It can establish the first
+    /// epoch but cannot replace a bound or retired one.
+    pub fn apply_session_state_snapshot(
+        &mut self,
+        snapshot: SessionStateSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Result<bool> {
+        self.apply_reconciled_session_state(snapshot, false, cx)
+    }
+
+    fn apply_reconciled_session_state(
+        &mut self,
+        snapshot: SessionStateSnapshot,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            self.reported_activity,
+            "Session does not use the session-state extension"
+        );
+        let accepted = if live {
+            self.session_state.accept_live(&snapshot)
+        } else {
+            self.session_state.accept_snapshot(&snapshot)
+        };
+        if !accepted {
+            return Ok(false);
+        }
+        let background_changed = self.reported_background != snapshot.background
+            || self.reported_background_known != snapshot.background_known;
+        self.reported_background = snapshot.background;
+        self.reported_background_known = snapshot.background_known;
+        self.update_session_state(snapshot.state.activity(), cx)?;
+        if background_changed {
+            cx.emit(AcpThreadEvent::StatusChanged);
+        }
+        cx.notify();
+        Ok(true)
+    }
+
+    /// Marks activity unknown without claiming the session is idle, as when a
+    /// payload is malformed or the connection ends.
+    pub fn mark_session_state_unknown(&mut self, cx: &mut Context<Self>) {
+        if !self.reported_activity {
+            return;
+        }
+        let previous = self.foreground_activity();
+        let background_changed = self.reported_background.take().is_some()
+            | self.reported_background_known.take().is_some();
+        self.activity.mark_unconfirmed();
+        if background_changed || previous != self.foreground_activity() {
+            cx.emit(AcpThreadEvent::StatusChanged);
+            cx.notify();
+        }
+    }
+
+    /// A reconnect gets a new epoch even for the same session.
+    pub fn reset_session_state_epoch(&mut self) {
+        self.session_state.reset();
+    }
+
+    pub fn reported_background_count(&self) -> Option<usize> {
+        self.reported_background
+            .as_ref()
+            .or(self.reported_background_known.as_ref())
+            .map(Vec::len)
+    }
+
+    pub fn reported_background_is_partial(&self) -> bool {
+        self.reported_background.is_none() && self.reported_background_known.is_some()
     }
 
     pub fn foreground_state(&self) -> Option<&acp_v2::StateUpdate> {
@@ -6591,7 +6779,7 @@ impl AcpThread {
         };
         call.structured_content.clear();
         call.structured_content.push(content);
-        call.update_raw_output_content(&languages, cx);
+        call.update_output_content(&languages, cx);
         cx.emit(AcpThreadEvent::EntryUpdated(index));
         Ok(())
     }
@@ -7644,6 +7832,9 @@ impl AcpThread {
         cx: &mut Context<Self>,
     ) -> Submission {
         let id = self.register_submission(message.clone().into(), cx);
+        if let Some(error) = self.read_only_error() {
+            return self.track_submission(id, None, cx, async move |_, _| Err(error));
+        }
         match self.submissions.transport().clone() {
             SubmissionTransport::Receipt(submissions) => {
                 let request = submissions.submit(message, cx);
@@ -7673,6 +7864,9 @@ impl AcpThread {
         cx: &mut Context<Self>,
     ) -> Submission {
         let id = self.register_submission(content.into(), cx);
+        if let Some(error) = self.read_only_error() {
+            return self.track_submission(id, None, cx, async move |_, _| Err(error));
+        }
         self.track_receipt_submission(id, request.into(), cx)
     }
 
@@ -7711,6 +7905,32 @@ impl AcpThread {
         self.emit_message_update(location, previous_entry_count, cx);
         cx.notify();
         Ok(())
+    }
+
+    pub fn append_steered_user_message(
+        &mut self,
+        content: Vec<acp_v2::ContentBlock>,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_streaming_text(cx);
+        let language_registry = self.project.read(cx).languages().clone();
+        let path_style = self.project.read(cx).path_style(cx);
+        let mut message = MessageContent::default();
+        for block in content {
+            message.append_prompt(block, &language_registry, path_style, cx);
+        }
+        self.push_entry(
+            AgentThreadEntry::UserMessage(UserMessage {
+                identity: MessageIdentity::Legacy(None),
+                meta: None,
+                client_id: None,
+                is_optimistic: true,
+                content: message,
+                indented: false,
+            }),
+            cx,
+        );
+        cx.notify();
     }
 
     pub fn finish_local_turn(&mut self, reason: acp_v2::StopReason, cx: &mut Context<Self>) {
@@ -7782,6 +8002,7 @@ impl AcpThread {
             SubmissionTransport::AgentOwned => false,
         };
         supports_retry
+            && !self.interactivity.is_read_only()
             && self
                 .submissions
                 .latest_id()
@@ -7797,6 +8018,9 @@ impl AcpThread {
             .map(|submission| submission.content.clone())
             .unwrap_or_default();
         let id = self.register_submission(content.clone(), cx);
+        if let Some(error) = self.read_only_error() {
+            return self.track_submission(id, None, cx, async move |_, _| Err(error));
+        }
         if let Err(error) = self.validate_prompt_content(&content) {
             return self.track_submission(id, None, cx, async move |_, _| Err(error));
         }
@@ -7856,11 +8080,13 @@ impl AcpThread {
                 }
             }),
         });
-        self.set_foreground_state(
-            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
-            cx,
-        );
-        cx.emit(AcpThreadEvent::StatusChanged);
+        if !self.uses_reported_activity() {
+            self.set_foreground_state(
+                acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                cx,
+            );
+            cx.emit(AcpThreadEvent::StatusChanged);
+        }
 
         let completion = async move |thread: WeakEntity<Self>, cx: &mut AsyncApp| {
             let response = rx.await;
@@ -7883,10 +8109,14 @@ impl AcpThread {
                 // state even when the send_task is cancelled before tx.send().
                 if is_same_turn {
                     this.running_turn.take();
-                    this.set_foreground_state(
-                        acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
-                        cx,
-                    );
+                    // With the session-state extension, a finished prompt does not
+                    // mean the whole session is idle.
+                    if !this.uses_reported_activity() {
+                        this.set_foreground_state(
+                            acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
+                            cx,
+                        );
+                    }
                 }
 
                 if this.turn_id == turn_id {
@@ -7963,18 +8193,20 @@ impl AcpThread {
                         if is_same_turn {
                             cx.emit(AcpThreadEvent::StatusChanged);
                         }
-                        let stop_reason = stop_reason_from_v1(&r.stop_reason);
-                        this.set_foreground_state(
-                            acp_v2::StateUpdate::Idle(
-                                acp_v2::IdleStateUpdate::new().stop_reason(stop_reason.clone()),
-                            ),
-                            cx,
-                        );
-                        cx.emit(AcpThreadEvent::Stopped {
-                            activity_generation: this.activity.generation(),
-                            activity_duration: this.activity.duration(),
-                            stop_reason,
-                        });
+                        if !this.uses_reported_activity() {
+                            let stop_reason = stop_reason_from_v1(&r.stop_reason);
+                            this.set_foreground_state(
+                                acp_v2::StateUpdate::Idle(
+                                    acp_v2::IdleStateUpdate::new().stop_reason(stop_reason.clone()),
+                                ),
+                                cx,
+                            );
+                            cx.emit(AcpThreadEvent::Stopped {
+                                activity_generation: this.activity.generation(),
+                                activity_duration: this.activity.duration(),
+                                stop_reason,
+                            });
+                        }
                         Ok(Some(r))
                     }
                     Err(e) => {
@@ -8055,7 +8287,14 @@ impl AcpThread {
             "This subagent's parent does not allow cancelling it"
         );
         self.flush_streaming_text(cx);
-        if self.uses_reported_activity() {
+        // A v1 session that reports activity still uses prompt responses for its
+        // turn, so cancelling before a follow-up must not wait for a receipt-style
+        // idle confirmation.
+        let waits_for_reported_idle = !matches!(
+            self.submissions.transport(),
+            SubmissionTransport::Completion
+        );
+        if waits_for_reported_idle {
             self.activity.ensure_observable()?;
             if self.foreground_activity() != ForegroundActivity::Idle
                 || self.has_unsettled_submissions()
@@ -8089,13 +8328,13 @@ impl AcpThread {
                     .context("Agent connection lost before cancellation was confirmed")
             }));
         }
-        // A v1 parent can act on a child's results after its own prompt response. An
-        // explicit stop still names the parent; starting a new prompt is not such a stop.
-        if self.running_turn.is_some()
-            || (matches!(permission_outcome, RequestPermissionOutcome::Cancelled)
-                && self.connection.announces_subagents()
-                && !self.subagents.is_empty())
-        {
+        // A parent can keep working after its prompt response, with reported activity
+        // or while processing results from a subagent.
+        let cancel_remote_activity = self.running_turn.is_some()
+            || (matches!(&permission_outcome, RequestPermissionOutcome::Cancelled)
+                && ((self.uses_reported_activity() && self.foreground_activity().is_active())
+                    || (self.connection.announces_subagents() && !self.subagents.is_empty())));
+        if cancel_remote_activity {
             self.connection.cancel(self.session_id(), cx)?;
         }
         self.cancel_outstanding_elicitations(cx);
@@ -8109,10 +8348,12 @@ impl AcpThread {
         };
         self.shrink_message_source_capacity(turn.first_entry_index);
         self.mark_pending_entries_as_canceled(permission_outcome, cx);
-        self.set_foreground_state(
-            acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
-            cx,
-        );
+        if !self.uses_reported_activity() {
+            self.set_foreground_state(
+                acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
+                cx,
+            );
+        }
         cx.emit(AcpThreadEvent::StatusChanged);
 
         // Wait for the send task to complete
@@ -8299,6 +8540,10 @@ impl AcpThread {
         client_id: ClientUserMessageId,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        // A rewound prompt is sent again, which a read-only session refuses.
+        if let Some(error) = self.read_only_error() {
+            return Task::ready(Err(error));
+        }
         let Some(truncate) = self.connection.truncate(self.session_id(), cx) else {
             return Task::ready(Err(anyhow!("not supported")));
         };
@@ -12456,6 +12701,124 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_read_only_sessions_take_no_prompts(cx: &mut TestAppContext) {
+        use interactivity::SessionInteractivity;
+
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(StubAgentConnection::new().with_retry());
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .expect("session");
+        let respond_to_next_prompt = || {
+            connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+                acp_v1::ContentChunk::new("Done".into()),
+            )]);
+        };
+        respond_to_next_prompt();
+        thread
+            .update(cx, |thread, cx| thread.send(vec!["first".into()], cx))
+            .await
+            .expect("first prompt");
+        cx.run_until_parked();
+        let can_rewind = |thread: &AcpThread, cx: &App| {
+            let message = thread
+                .entries
+                .iter()
+                .find_map(|entry| entry.user_message())
+                .expect("user message");
+            thread.can_rewind_to(message.client_id.as_ref(), cx)
+        };
+        thread.read_with(cx, |thread, cx| {
+            assert!(thread.can_retry(cx));
+            assert!(can_rewind(thread, cx));
+        });
+        let entries = thread.read_with(cx, |thread, _| thread.entries.len());
+
+        let updated_entries = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let updated_entries = updated_entries.clone();
+            cx.subscribe(&thread, move |_, event, _| {
+                if let AcpThreadEvent::EntryUpdated(ix) = event {
+                    updated_entries.borrow_mut().push(*ix);
+                }
+            })
+            .detach();
+        });
+        let read_only = SessionInteractivity::ReadOnly {
+            reason: Some("Open in Codex Desktop.".into()),
+        };
+        thread.update(cx, |thread, cx| {
+            thread.set_interactivity(read_only.clone(), cx)
+        });
+        cx.run_until_parked();
+        // Past prompts can't be edited and sent again either.
+        assert_eq!(*updated_entries.borrow(), vec![0]);
+        thread.read_with(cx, |thread, cx| {
+            assert_eq!(thread.interactivity(), &read_only);
+            assert!(!thread.can_retry(cx));
+            assert!(!can_rewind(thread, cx));
+        });
+
+        let error = thread
+            .update(cx, |thread, cx| thread.send(vec!["second".into()], cx))
+            .await
+            .expect_err("a read-only session takes no prompts");
+        assert_eq!(error.to_string(), "Open in Codex Desktop.");
+        thread
+            .update(cx, |thread, cx| thread.retry(cx))
+            .await
+            .expect_err("nor retries");
+        let client_id = thread.read_with(cx, |thread, _| {
+            thread
+                .entries
+                .iter()
+                .find_map(|entry| entry.user_message()?.client_id.clone())
+                .expect("client id")
+        });
+        thread
+            .update(cx, |thread, cx| thread.rewind(client_id, cx))
+            .await
+            .expect_err("nor rewinds, which send the prompt again");
+        thread
+            .update(cx, |thread, cx| {
+                thread.submit_receipt(
+                    vec!["receipt".into()],
+                    Task::ready(Ok(acp_v2::PromptResponse::new("receipt"))),
+                    cx,
+                )
+            })
+            .await
+            .expect_err("nor receipt submissions");
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.entries.len()),
+            entries
+        );
+
+        thread.update(cx, |thread, cx| {
+            thread.set_interactivity(SessionInteractivity::Full, cx)
+        });
+        thread.read_with(cx, |thread, cx| {
+            assert!(thread.can_retry(cx));
+            assert!(can_rewind(thread, cx));
+        });
+        respond_to_next_prompt();
+        thread
+            .update(cx, |thread, cx| thread.send(vec!["third".into()], cx))
+            .await
+            .expect("a writable session takes prompts again");
+        cx.run_until_parked();
+        assert!(thread.read_with(cx, |thread, _| thread.entries.len()) > entries);
+    }
+
+    #[gpui::test]
     async fn test_unsupported_legacy_prompt_preserves_running_turn(cx: &mut TestAppContext) {
         init_test(cx);
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
@@ -12576,6 +12939,451 @@ mod tests {
         });
         cx.update(|cx| connection.track_session(&thread, cx));
         (thread, connection)
+    }
+
+    async fn new_session_state_test_thread(
+        cx: &mut TestAppContext,
+    ) -> (Entity<AcpThread>, Rc<StubAgentConnection>) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(StubAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .expect("session-state session");
+        thread.update(cx, |thread, cx| thread.enable_reported_activity(cx));
+        (thread, connection)
+    }
+
+    fn session_state(
+        state: ReportedSessionState,
+        epoch: &str,
+        revision: u64,
+    ) -> SessionStateSnapshot {
+        SessionStateSnapshot {
+            state,
+            epoch: epoch.into(),
+            revision,
+            background: None,
+            background_known: None,
+            background_malformed: false,
+            background_known_malformed: false,
+        }
+    }
+
+    #[gpui::test]
+    async fn session_state_own_prompt_completion_does_not_infer_idle(cx: &mut TestAppContext) {
+        let (thread, connection) = new_session_state_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_live_session_state(session_state(ReportedSessionState::Idle, "one", 1), cx)
+                .expect("idle snapshot");
+        });
+
+        let complete = connection.defer_next_prompt_response();
+        let first = thread.update(cx, |thread, cx| thread.send(vec!["first".into()], cx));
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_live_session_state(
+                    session_state(ReportedSessionState::Running, "one", 2),
+                    cx,
+                )
+                .expect("service activity while the prompt runs");
+        });
+        complete
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("complete first prompt");
+        first.await.expect("first submission");
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Running,
+                "one finished prompt must not hide the session's remaining work"
+            );
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+        });
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_live_session_state(session_state(ReportedSessionState::Idle, "one", 3), cx)
+                .expect("idle snapshot");
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Idle
+        );
+
+        let complete = connection.defer_next_prompt_response();
+        let second = thread.update(cx, |thread, cx| thread.send(vec!["second".into()], cx));
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_live_session_state(
+                    session_state(ReportedSessionState::Running, "one", 4),
+                    cx,
+                )
+                .expect("service activity after the second prompt");
+        });
+        complete
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("complete second prompt");
+        second.await.expect("second submission");
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Running,
+                "a later prompt's completion is also only one prompt finishing"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn session_state_is_visible_without_a_prompt_and_requires_action_is_whole_session(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread, _connection) = new_session_state_test_thread(cx).await;
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.foreground_activity()),
+            ForegroundActivity::Unconfirmed
+        );
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_live_session_state(
+                    session_state(ReportedSessionState::Running, "one", 1),
+                    cx,
+                )
+                .expect("service-initiated running snapshot");
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Generating
+        );
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_live_session_state(
+                    session_state(ReportedSessionState::RequiresAction, "one", 2),
+                    cx,
+                )
+                .expect("requires-action snapshot");
+        });
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::RequiresAction
+            );
+            assert!(thread.is_waiting_for_confirmation());
+        });
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_live_session_state(session_state(ReportedSessionState::Idle, "one", 3), cx)
+                .expect("idle snapshot");
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Idle
+        );
+    }
+
+    #[gpui::test]
+    async fn session_state_live_epoch_retires_old_snapshots(cx: &mut TestAppContext) {
+        let (thread, _connection) = new_session_state_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_live_session_state(
+                    session_state(ReportedSessionState::RequiresAction, "one", 5),
+                    cx,
+                )
+                .expect("newest snapshot");
+        });
+
+        thread.update(cx, |thread, cx| {
+            assert!(
+                !thread
+                    .apply_live_session_state(
+                        session_state(ReportedSessionState::Idle, "one", 4),
+                        cx
+                    )
+                    .expect("stale live snapshot")
+            );
+            assert!(
+                !thread
+                    .apply_session_state_snapshot(
+                        session_state(ReportedSessionState::Idle, "two", 9),
+                        cx
+                    )
+                    .expect("ordinary snapshot from another epoch")
+            );
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.foreground_activity()),
+            ForegroundActivity::RequiresAction
+        );
+
+        // A bridge can restart its service without resetting the client stdio:
+        // the live epoch replaces the old one even with a lower revision.
+        thread.update(cx, |thread, cx| {
+            assert!(
+                thread
+                    .apply_live_session_state(
+                        session_state(ReportedSessionState::Idle, "two", 1),
+                        cx
+                    )
+                    .expect("live epoch replacement")
+            );
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Idle
+        );
+
+        thread.update(cx, |thread, cx| {
+            assert!(
+                !thread
+                    .apply_live_session_state(
+                        session_state(ReportedSessionState::Running, "one", 6),
+                        cx
+                    )
+                    .expect("late live snapshot from retired epoch")
+            );
+            assert!(
+                !thread
+                    .apply_session_state_snapshot(
+                        session_state(ReportedSessionState::Running, "one", 6),
+                        cx
+                    )
+                    .expect("late response from retired epoch")
+            );
+            assert!(
+                !thread
+                    .apply_session_state_snapshot(
+                        session_state(ReportedSessionState::Running, "two", 0),
+                        cx
+                    )
+                    .expect("older response in the current epoch")
+            );
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Idle
+        );
+
+        thread.update(cx, |thread, _cx| thread.reset_session_state_epoch());
+        thread.update(cx, |thread, cx| {
+            assert!(
+                thread
+                    .apply_live_session_state(
+                        session_state(ReportedSessionState::Running, "one", 1),
+                        cx
+                    )
+                    .expect("first snapshot after reconnect")
+            );
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Generating
+        );
+    }
+
+    #[gpui::test]
+    async fn session_state_matching_duplicate_restores_confirmation(cx: &mut TestAppContext) {
+        let (thread, _connection) = new_session_state_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_live_session_state(
+                    session_state(ReportedSessionState::Running, "one", 5),
+                    cx,
+                )
+                .expect("running snapshot");
+            thread.mark_session_state_unknown(cx);
+        });
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Unconfirmed
+            );
+        });
+
+        thread.update(cx, |thread, cx| {
+            assert!(
+                thread
+                    .apply_live_session_state(
+                        session_state(ReportedSessionState::Running, "one", 5),
+                        cx
+                    )
+                    .expect("matching duplicate")
+            );
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Generating
+        );
+
+        thread.update(cx, |thread, cx| {
+            thread.mark_session_state_unknown(cx);
+            assert!(
+                !thread
+                    .apply_live_session_state(
+                        session_state(ReportedSessionState::Idle, "one", 5),
+                        cx
+                    )
+                    .expect("conflicting same revision")
+            );
+        });
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Unconfirmed
+            );
+        });
+
+        thread.update(cx, |thread, cx| {
+            assert!(
+                thread
+                    .apply_live_session_state(
+                        session_state(ReportedSessionState::Idle, "one", 6),
+                        cx
+                    )
+                    .expect("new revision")
+            );
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Idle
+        );
+    }
+
+    #[gpui::test]
+    async fn background_confirmation_is_cleared_and_matching_snapshot_restores_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (thread, _connection) = new_session_state_test_thread(cx).await;
+        let mut snapshot = session_state(ReportedSessionState::Idle, "one", 2);
+        snapshot.background_known = Some(vec![serde_json::json!({"type":"_task"})]);
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_live_session_state(snapshot.clone(), cx)
+                .expect("partial snapshot");
+            assert_eq!(thread.reported_background_count(), Some(1));
+            assert!(thread.reported_background_is_partial());
+            thread.mark_session_state_unknown(cx);
+            assert_eq!(thread.reported_background_count(), None);
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Unconfirmed
+            );
+            assert!(
+                thread
+                    .apply_session_state_snapshot(snapshot, cx)
+                    .expect("same snapshot")
+            );
+            assert_eq!(thread.reported_background_count(), Some(1));
+            assert_eq!(thread.foreground_activity(), ForegroundActivity::Idle);
+
+            thread.reported_activity = false;
+            thread.enable_reported_activity(cx);
+            assert_eq!(thread.reported_background_count(), None);
+            assert!(!thread.reported_background_is_partial());
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Unconfirmed
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn session_state_rejected_prompt_does_not_invent_running(cx: &mut TestAppContext) {
+        let (thread, connection) = new_session_state_test_thread(cx).await;
+        let complete = connection.defer_next_prompt_response();
+        let submission = thread.update(cx, |thread, cx| thread.send(vec!["rejected".into()], cx));
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Unconfirmed,
+                "submitting a prompt must not invent running activity"
+            );
+        });
+
+        complete
+            .send(Err(anyhow!("rejected before any state transition")))
+            .expect("reject prompt");
+        assert!(submission.await.is_err());
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Unconfirmed,
+                "a rejected prompt leaves authoritative activity untouched"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn session_state_disconnect_is_unknown_not_idle(cx: &mut TestAppContext) {
+        let (thread, _connection) = new_session_state_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            thread
+                .apply_live_session_state(session_state(ReportedSessionState::Idle, "one", 1), cx)
+                .expect("idle snapshot");
+            thread.mark_session_state_unknown(cx);
+        });
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Unconfirmed
+            );
+            assert_eq!(thread.status(), ThreadStatus::Unconfirmed);
+        });
+    }
+
+    #[gpui::test]
+    async fn prompt_completion_still_infers_idle_without_the_extension(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(StubAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[Path::new(path!("/test"))]),
+                    cx,
+                )
+            })
+            .await
+            .expect("legacy session");
+        let complete = connection.defer_next_prompt_response();
+        let submission = thread.update(cx, |thread, cx| thread.send(vec!["hello".into()], cx));
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.status(),
+                ThreadStatus::Generating,
+                "legacy prompt submission still infers running"
+            );
+        });
+        complete
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("complete prompt");
+        submission.await.expect("submission");
+        thread.read_with(cx, |thread, _| {
+            assert!(!thread.uses_reported_activity());
+            assert_eq!(thread.status(), ThreadStatus::Idle);
+        });
     }
 
     fn idle_with(stop_reason: acp_v2::StopReason) -> acp_v2::StateUpdate {

@@ -137,6 +137,18 @@ pub trait AgentConnection {
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>>;
 
+    fn new_session_with_attributes(
+        self: Rc<Self>,
+        _project: Entity<Project>,
+        _work_dirs: PathList,
+        _attributes: SessionAttributes,
+        _cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "initial session attributes not supported"
+        )))
+    }
+
     /// Whether this agent supports loading existing sessions.
     fn supports_load_session(&self) -> bool {
         false
@@ -266,6 +278,22 @@ pub trait AgentConnection {
     /// existing turn. Adapters must also validate when called directly.
     fn validate_prompt_content(&self, _content: &[acp_v2::ContentBlock]) -> Result<()> {
         Ok(())
+    }
+
+    fn supports_steering(&self, _session_id: &acp_v2::SessionId, _cx: &App) -> bool {
+        false
+    }
+
+    fn steer(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        _content: Vec<acp_v2::ContentBlock>,
+        _prompt_id: SharedString,
+        _cx: &App,
+    ) -> Task<Result<SteeringOutcome, SteeringError>> {
+        Task::ready(Err(SteeringError::Refused(anyhow::anyhow!(
+            "This agent does not support steering"
+        ))))
     }
 
     /// Receipt transports acknowledge acceptance through `receipt_submissions`
@@ -430,6 +458,34 @@ pub trait ReceiptSessionSubmissions {
 pub trait AgentSessionRetry {
     fn run(&self, cx: &mut App) -> Task<Result<acp_v1::PromptResponse>>;
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteeringOutcome {
+    Injected,
+    /// The agent delivers the accepted message on the session's update stream.
+    InjectedWithEcho,
+    PromptRequired,
+}
+
+#[derive(Debug)]
+pub enum SteeringError {
+    Refused(anyhow::Error),
+    DeliveryUnknown(anyhow::Error),
+}
+
+impl fmt::Display for SteeringError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(error) => write!(formatter, "Steering refused: {error}"),
+            Self::DeliveryUnknown(error) => write!(
+                formatter,
+                "Steering delivery is unknown; the message will not be sent again automatically: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SteeringError {}
 
 pub trait AgentTelemetry {
     /// A representation of the current thread state that can be serialized for
@@ -598,13 +654,85 @@ impl From<acp_v2::SessionInfoUpdate> for AgentSessionInfoUpdate {
 #[derive(Debug, Clone)]
 pub enum SessionListUpdate {
     Refresh,
+    GroupsChanged {
+        project_key: String,
+    },
     SessionInfo {
         session_id: acp_v2::SessionId,
         update: AgentSessionInfoUpdate,
     },
+    /// The agent reported that it no longer has this session.
+    SessionRemoved {
+        session_id: acp_v2::SessionId,
+    },
+    /// The current activity snapshot of a listed session. `None` means the agent
+    /// advertised the extension but this update was malformed, so activity is
+    /// unconfirmed rather than idle.
+    SessionState {
+        session_id: acp_v2::SessionId,
+        snapshot: Option<crate::SessionStateSnapshot>,
+    },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGroup {
+    pub group_id: String,
+    pub name: String,
+}
+
+pub type SessionAttributes = serde_json::Map<String, serde_json::Value>;
+
 pub trait AgentSessionList {
+    /// Whether this list still belongs to a usable connection.
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    /// An occasional full refresh can recover push notifications missed in transit.
+    fn reconciliation_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    fn service_id(&self) -> Option<&str> {
+        None
+    }
+    fn supports_session_attributes(&self) -> bool {
+        false
+    }
+    fn supports_groups(&self) -> bool {
+        false
+    }
+
+    fn get_session_attributes(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        _cx: &mut App,
+    ) -> Task<Result<SessionAttributes>> {
+        Task::ready(Err(anyhow::anyhow!("session attributes not supported")))
+    }
+    fn patch_session_attributes(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        _patch: SessionAttributes,
+        _cx: &mut App,
+    ) -> Task<Result<SessionAttributes>> {
+        Task::ready(Err(anyhow::anyhow!("session attributes not supported")))
+    }
+    fn list_groups(&self, _project_key: &str, _cx: &mut App) -> Task<Result<Vec<SessionGroup>>> {
+        Task::ready(Err(anyhow::anyhow!("session groups not supported")))
+    }
+    fn set_group(
+        &self,
+        _project_key: &str,
+        _group: SessionGroup,
+        _cx: &mut App,
+    ) -> Task<Result<SessionGroup>> {
+        Task::ready(Err(anyhow::anyhow!("session groups not supported")))
+    }
+    fn delete_group(&self, _project_key: &str, _group_id: &str, _cx: &mut App) -> Task<Result<()>> {
+        Task::ready(Err(anyhow::anyhow!("session groups not supported")))
+    }
     fn list_sessions(
         &self,
         request: AgentSessionListRequest,
@@ -625,6 +753,33 @@ pub trait AgentSessionList {
 
     fn watch(&self, _cx: &mut App) -> Option<async_channel::Receiver<SessionListUpdate>> {
         None
+    }
+
+    /// Whether the agent pushes changes to its session list, so that watchers
+    /// don't need to poll it.
+    fn notifies_changes(&self) -> bool {
+        false
+    }
+
+    /// Whether the agent advertises the session-state extension, so that listed
+    /// sessions without a snapshot have unknown rather than idle activity.
+    fn supports_session_state(&self) -> bool {
+        false
+    }
+
+    /// Whether the agent keeps an archived flag for its sessions, which
+    /// [`Self::set_session_archived`] sets.
+    fn supports_archive(&self) -> bool {
+        false
+    }
+
+    fn set_session_archived(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        _archived: bool,
+        _cx: &mut App,
+    ) -> Task<Result<()>> {
+        Task::ready(Err(anyhow::anyhow!("set_session_archived not supported")))
     }
 
     fn notify_refresh(&self) {}
@@ -1044,6 +1199,10 @@ mod test_support {
         description_format: AgentDescriptionFormat,
         next_authenticate_response: Arc<Mutex<Option<oneshot::Receiver<Result<()>>>>>,
         next_load_error: Arc<Mutex<Option<anyhow::Error>>>,
+        next_steering_response:
+            Arc<Mutex<Option<oneshot::Receiver<Result<SteeringOutcome, SteeringError>>>>>,
+        steering_calls: Arc<Mutex<Vec<Vec<acp_v2::ContentBlock>>>>,
+        supports_steering: bool,
         next_receipt_response:
             Arc<Mutex<Option<oneshot::Receiver<Result<acp_v2::PromptResponse>>>>>,
         receipt_prompt: Arc<Mutex<Option<Vec<acp_v2::ContentBlock>>>>,
@@ -1095,6 +1254,9 @@ mod test_support {
                 description_format: AgentDescriptionFormat::PlainText,
                 next_authenticate_response: Default::default(),
                 next_load_error: Default::default(),
+                next_steering_response: Default::default(),
+                steering_calls: Default::default(),
+                supports_steering: false,
                 next_receipt_response: Default::default(),
                 receipt_prompt: Default::default(),
                 next_truncate: Default::default(),
@@ -1128,6 +1290,23 @@ mod test_support {
 
         pub fn set_next_load_error(&self, error: anyhow::Error) {
             *self.next_load_error.lock() = Some(error);
+        }
+
+        pub fn with_steering(mut self) -> Self {
+            self.supports_steering = true;
+            self
+        }
+
+        pub fn defer_next_steering_response(
+            &self,
+        ) -> oneshot::Sender<Result<SteeringOutcome, SteeringError>> {
+            let (sender, receiver) = oneshot::channel();
+            *self.next_steering_response.lock() = Some(receiver);
+            sender
+        }
+
+        pub fn steering_calls(&self) -> Vec<Vec<acp_v2::ContentBlock>> {
+            self.steering_calls.lock().clone()
         }
 
         pub fn shutdown_calls(&self) -> usize {
@@ -1377,6 +1556,29 @@ mod test_support {
     }
 
     impl AgentConnection for StubAgentConnection {
+        fn supports_steering(&self, _session_id: &acp_v2::SessionId, _cx: &App) -> bool {
+            self.supports_steering
+        }
+
+        fn steer(
+            &self,
+            _session_id: &acp_v2::SessionId,
+            content: Vec<acp_v2::ContentBlock>,
+            _prompt_id: SharedString,
+            cx: &App,
+        ) -> Task<Result<SteeringOutcome, SteeringError>> {
+            self.steering_calls.lock().push(content);
+            let response = self.next_steering_response.lock().take();
+            cx.foreground_executor().spawn(async move {
+                match response {
+                    Some(response) => response
+                        .await
+                        .map_err(|error| SteeringError::DeliveryUnknown(error.into()))?,
+                    None => Ok(SteeringOutcome::Injected),
+                }
+            })
+        }
+
         fn description_format(&self) -> AgentDescriptionFormat {
             self.description_format
         }

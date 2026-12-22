@@ -72,10 +72,38 @@ impl<'a> From<&'a RemoteConnectionOptions> for RemoteConnectionIdentity<'a> {
     }
 }
 
+/// Keeps existing Gorynych session keys readable, including the Docker display name
+/// that workspace identity no longer uses.
+pub fn remote_connection_persistence_key(options: &RemoteConnectionOptions) -> String {
+    match options {
+        RemoteConnectionOptions::Ssh(options) => format!(
+            "ssh:{}@{}:{}",
+            options.username.as_deref().unwrap_or_default(),
+            options.host.to_cow(),
+            options
+                .port
+                .map(|port| port.to_string())
+                .unwrap_or_default(),
+        ),
+        RemoteConnectionOptions::Wsl(options) => format!(
+            "wsl:{}@{}",
+            options.user.as_deref().unwrap_or_default(),
+            options.distro_name,
+        ),
+        RemoteConnectionOptions::Docker(options) => format!(
+            "docker:{}@{}:{}",
+            options.remote_user, options.name, options.container_id,
+        ),
+        #[cfg(any(test, feature = "test-support"))]
+        RemoteConnectionOptions::Mock(options) => format!("mock:{}", options.id),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
+    use super::remote_connection_persistence_key;
     use crate::{
         DockerConnectionOptions, RemoteConnectionOptions, SshConnectionOptions,
         WslConnectionOptions,
@@ -161,5 +189,9 @@ mod tests {
         });
 
         assert_eq!(left.identity(), right.identity());
+        assert_eq!(
+            remote_connection_persistence_key(&right),
+            "docker:anth@zed-dev:container-123"
+        );
     }
 }

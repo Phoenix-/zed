@@ -357,7 +357,7 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub expand_edit_card: Option<bool>,
-    /// Whether to have terminal cards in the agent panel expanded, showing the whole command output.
+    /// Initially expand command cards in the agent panel to show the full command and output.
     ///
     /// Default: true
     pub expand_terminal_card: Option<bool>,
@@ -908,6 +908,14 @@ pub enum CustomAgentServerSettings {
         /// Default: {}
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Whether to keep this agent's sessions in sync with the threads sidebar:
+        /// sessions created outside of Zed appear as threads, and threads disappear
+        /// when the agent removes their sessions.
+        ///
+        /// Requires the agent to support listing sessions.
+        ///
+        /// Default: false
+        auto_import_sessions: Option<bool>,
     },
     // Used for the ACP extension migration
     #[serde(alias = "extension")]
@@ -937,6 +945,14 @@ pub enum CustomAgentServerSettings {
         /// Default: {}
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Whether to keep this agent's sessions in sync with the threads sidebar:
+        /// sessions created outside of Zed appear as threads, and threads disappear
+        /// when the agent removes their sessions.
+        ///
+        /// Requires the agent to support listing sessions.
+        ///
+        /// Default: false
+        auto_import_sessions: Option<bool>,
     },
 }
 

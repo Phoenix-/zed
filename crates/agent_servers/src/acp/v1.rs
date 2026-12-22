@@ -11,16 +11,17 @@ use super::{
 };
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
-    AgentSessionListResponse, ElicitationStore,
+    AgentSessionListResponse, ElicitationStore, SteeringError, SteeringOutcome,
 };
 use action_log::ActionLog;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::{
     Agent, Client, HandleDispatchFrom, JsonRpcRequest, Lines,
     v1::{Builder, ConnectionTo, Responder},
-    v2::Builder as V2Builder,
+    v2::{Builder as V2Builder, ConnectionTo as V2ConnectionTo},
 };
 use agent_client_protocol::{
+    Handled, UntypedMessage,
     v1::schema::{self as acp, ErrorCode},
     v2::schema as acp_v2,
 };
@@ -48,11 +49,17 @@ use util::path_list::PathList;
 use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, AsyncApp, Entity, SharedString, Subscription, Task, WeakEntity};
 
+use acp_thread::interactivity::{SessionInteractivity, interactivity_from_meta};
 use acp_thread::{AcpThread, LoadError, TerminalProviderEvent};
 use terminal::TerminalBuilder;
 use terminal::terminal_settings::{AlternateScroll, CursorShape};
 
 use crate::{CURSOR_ID, GEMINI_ID};
+
+pub(super) mod session_list_changes;
+pub(crate) mod session_state;
+use session_list_changes::{handle_groups_changed, handle_sessions_changed};
+use session_state::{SessionStateExtension, handle_session_state_notification};
 
 pub const GEMINI_TERMINAL_AUTH_METHOD_ID: &str = "spawn-gemini-cli";
 const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
@@ -85,6 +92,8 @@ pub struct AcpConnection {
     auth_status: Option<Rc<ConnectionAuthStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
     agent_capabilities: acp::AgentCapabilities,
+    steering_supported: bool,
+    session_steering: RefCell<HashMap<acp_v2::SessionId, bool>>,
     /// Whether Zed advertised the subagents capability on this connection.
     accepts_subagent_updates: bool,
     request_elicitations: Entity<ElicitationStore>,
@@ -97,6 +106,7 @@ pub struct AcpConnection {
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
     _wait_task: Task<()>,
     _stderr_task: Shared<Task<()>>,
+    session_state: Rc<RefCell<SessionStateExtension>>,
 }
 
 #[derive(Clone, Default)]
@@ -190,9 +200,78 @@ struct PendingAcpSession {
     task: Shared<Task<Result<(), Arc<anyhow::Error>>>>,
 }
 
+#[derive(Default)]
 struct SessionConfigResponse {
     modes: Option<acp::SessionModeState>,
     config_options: Option<Vec<acp::SessionConfigOption>>,
+    /// Whether the opened session takes prompts. A response that doesn't say opens
+    /// it writable.
+    interactivity: SessionInteractivity,
+    /// The extension's current activity snapshot reported with the response.
+    session_state: Option<acp_thread::SessionStateSnapshot>,
+    steering: Option<bool>,
+}
+
+pub(super) fn steering_session_override(meta: Option<&acp::Meta>) -> Option<bool> {
+    meta?
+        .get("gorynych/steering")
+        .map(|value| value.as_bool().unwrap_or(false))
+}
+
+pub(super) fn steering_advertised(meta: Option<&acp::Meta>) -> bool {
+    meta.and_then(|meta| meta.get("steering"))
+        .and_then(|steering| steering.get("supported"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+pub(super) fn steering_request(
+    session_id: &acp_v2::SessionId,
+    content: Vec<acp_v2::ContentBlock>,
+    prompt_id: &str,
+) -> Result<UntypedMessage> {
+    let request =
+        acp_thread::content::prompt_to_v1(acp_v2::PromptRequest::new(session_id.clone(), content))?;
+    let mut params = serde_json::to_value(request)?;
+    params["_meta"] = serde_json::json!({
+        "steering": { "idleBehavior": "promptRequired" },
+        "gorynych/promptId": prompt_id,
+    });
+    Ok(UntypedMessage {
+        method: "_session/steering".into(),
+        params,
+    })
+}
+
+pub(super) fn steering_response(
+    response: Result<serde_json::Value, agent_client_protocol::Error>,
+) -> Result<SteeringOutcome, SteeringError> {
+    match response {
+        Ok(response) => match response.get("outcome").and_then(serde_json::Value::as_str) {
+            Some("injected" | "startedNewTurn") => Ok(SteeringOutcome::Injected),
+            Some("promptRequired" | "noActiveTurn") => Ok(SteeringOutcome::PromptRequired),
+            _ => Err(SteeringError::DeliveryUnknown(anyhow!(
+                "The agent returned an unrecognized steering outcome"
+            ))),
+        },
+        Err(error) => {
+            let refused = error.code == ErrorCode::MethodNotFound
+                || error.code == ErrorCode::InvalidParams
+                || (error.code == ErrorCode::InvalidRequest
+                    && error.data.as_ref().is_some_and(|data| {
+                        data.get("gorynych/steerRefused")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|reason| {
+                                matches!(reason, "notSupported" | "turnNotSteerable")
+                            })
+                    }));
+            if refused {
+                Err(SteeringError::Refused(error.into()))
+            } else {
+                Err(SteeringError::DeliveryUnknown(error.into()))
+            }
+        }
+    }
 }
 
 /// Sends `request` and returns its response. Once the response arrives, the agent's later
@@ -251,10 +330,34 @@ impl ConfigOptions {
     }
 }
 
+#[derive(Clone)]
+enum SessionListConnection {
+    V1(ConnectionTo<Agent>),
+    V2(V2ConnectionTo<Agent>, mpsc::UnboundedSender<ForegroundWork>),
+}
+
+impl SessionListConnection {
+    async fn request<Request: JsonRpcRequest>(
+        &self,
+        request: Request,
+    ) -> Result<Request::Response, agent_client_protocol::Error> {
+        match self {
+            Self::V1(connection) => connection.send_request(request).block_task().await,
+            Self::V2(connection, _) => connection.send_request(request).block_task().await,
+        }
+    }
+}
+
 pub struct AcpSessionList {
-    connection: ConnectionTo<Agent>,
+    connection: SessionListConnection,
     sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
     supports_delete: bool,
+    notifies_changes: bool,
+    supports_archive: bool,
+    supports_session_state: bool,
+    supports_session_attributes: bool,
+    supports_groups: bool,
+    service_id: Option<String>,
     updates_tx: async_channel::Sender<acp_thread::SessionListUpdate>,
     updates_rx: async_channel::Receiver<acp_thread::SessionListUpdate>,
 }
@@ -265,14 +368,52 @@ impl AcpSessionList {
         sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
         supports_delete: bool,
     ) -> Self {
+        Self::with_connection(
+            SessionListConnection::V1(connection),
+            sessions,
+            supports_delete,
+        )
+    }
+
+    pub(super) fn new_v2(
+        connection: V2ConnectionTo<Agent>,
+        dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
+        sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
+        response: &acp_v2::InitializeResponse,
+    ) -> Option<Rc<Self>> {
+        let session = response.capabilities.session.as_ref()?;
+        let mut list = Self::with_connection(
+            SessionListConnection::V2(connection, dispatch_tx),
+            sessions,
+            session.delete.is_some(),
+        );
+        list.configure_extensions(response.capabilities.meta.as_ref(), response.meta.as_ref());
+        Some(Rc::new(list))
+    }
+
+    fn with_connection(
+        connection: SessionListConnection,
+        sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
+        supports_delete: bool,
+    ) -> Self {
         let (tx, rx) = async_channel::unbounded();
         Self {
             connection,
             sessions,
             supports_delete,
+            notifies_changes: false,
+            supports_archive: false,
+            supports_session_state: false,
+            supports_session_attributes: false,
+            supports_groups: false,
+            service_id: None,
             updates_tx: tx,
             updates_rx: rx,
         }
+    }
+
+    pub(super) fn disconnect(&self) {
+        self.updates_tx.close();
     }
 
     fn notify_update(&self) {
@@ -286,24 +427,101 @@ impl AcpSessionList {
         session_id: acp_v2::SessionId,
         update: impl Into<acp_thread::AgentSessionInfoUpdate>,
     ) {
+        if self.updates_tx.receiver_count() <= 1 {
+            return;
+        }
         let update = update.into();
         self.updates_tx
             .try_send(acp_thread::SessionListUpdate::SessionInfo { session_id, update })
             .log_err();
     }
+
+    pub(super) fn send_state_update(
+        &self,
+        session_id: acp_v2::SessionId,
+        snapshot: Option<acp_thread::SessionStateSnapshot>,
+    ) {
+        if self.updates_tx.receiver_count() <= 1 {
+            return;
+        }
+        self.updates_tx
+            .try_send(acp_thread::SessionListUpdate::SessionState {
+                session_id,
+                snapshot,
+            })
+            .log_err();
+    }
 }
 
 impl AgentSessionList for AcpSessionList {
+    fn is_alive(&self) -> bool {
+        !self.updates_tx.is_closed()
+    }
+
+    fn reconciliation_interval(&self) -> Option<std::time::Duration> {
+        (matches!(self.connection, SessionListConnection::V2(..)) && self.notifies_changes)
+            .then_some(std::time::Duration::from_secs(10 * 60))
+    }
+
+    fn service_id(&self) -> Option<&str> {
+        self.service_id.as_deref()
+    }
+    fn supports_session_attributes(&self) -> bool {
+        self.supports_session_attributes
+    }
+    fn supports_groups(&self) -> bool {
+        self.supports_groups
+    }
+
+    fn get_session_attributes(
+        &self,
+        session_id: &acp_v2::SessionId,
+        cx: &mut App,
+    ) -> Task<Result<acp_thread::SessionAttributes>> {
+        self.send_get_attributes(session_id, cx)
+    }
+    fn patch_session_attributes(
+        &self,
+        session_id: &acp_v2::SessionId,
+        patch: acp_thread::SessionAttributes,
+        cx: &mut App,
+    ) -> Task<Result<acp_thread::SessionAttributes>> {
+        self.send_patch_attributes(session_id, patch, cx)
+    }
+    fn list_groups(
+        &self,
+        project_key: &str,
+        cx: &mut App,
+    ) -> Task<Result<Vec<acp_thread::SessionGroup>>> {
+        self.send_list_groups(project_key, cx)
+    }
+    fn set_group(
+        &self,
+        project_key: &str,
+        group: acp_thread::SessionGroup,
+        cx: &mut App,
+    ) -> Task<Result<acp_thread::SessionGroup>> {
+        self.send_set_group(project_key, group, cx)
+    }
+    fn delete_group(&self, project_key: &str, group_id: &str, cx: &mut App) -> Task<Result<()>> {
+        self.send_delete_group(project_key, group_id, cx)
+    }
     fn list_sessions(
         &self,
         request: AgentSessionListRequest,
         cx: &mut App,
     ) -> Task<Result<AgentSessionListResponse>> {
-        let conn = self.connection.clone();
+        let conn = match &self.connection {
+            SessionListConnection::V1(connection) => connection.clone(),
+            SessionListConnection::V2(connection, dispatch_tx) => {
+                return super::v2::list_sessions(connection, dispatch_tx, request, cx);
+            }
+        };
         cx.foreground_executor().spawn(async move {
             let acp_request = acp::ListSessionsRequest::new()
                 .cwd(request.cwd)
-                .cursor(request.cursor);
+                .cursor(request.cursor)
+                .meta(request.meta);
             let response = conn
                 .send_request(acp_request)
                 .block_task()
@@ -341,7 +559,11 @@ impl AgentSessionList for AcpSessionList {
 
     fn delete_session(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> Task<Result<()>> {
         if !self.supports_delete() {
-            return Task::ready(Err(anyhow::anyhow!("delete_session not supported")));
+            let message = match self.connection {
+                SessionListConnection::V1(_) => "delete_session not supported",
+                SessionListConnection::V2(..) => "Deleting sessions is not supported",
+            };
+            return Task::ready(Err(anyhow!(message)));
         }
         if self
             .sessions
@@ -354,17 +576,31 @@ impl AgentSessionList for AcpSessionList {
 
         let conn = self.connection.clone();
         let updates_tx = self.updates_tx.clone();
-        let session_id = acp::SessionId::new(session_id.0.clone());
+        let session_id = session_id.clone();
         cx.foreground_executor().spawn(async move {
-            match conn
-                .send_request(acp::DeleteSessionRequest::new(session_id))
-                .block_task()
-                .await
-            {
-                Ok(_) => {}
-                Err(error)
-                    if error.code == agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND => {}
-                Err(error) => return Err(map_acp_error(error)),
+            let response = match conn {
+                SessionListConnection::V1(connection) => connection
+                    .send_request(acp::DeleteSessionRequest::new(acp::SessionId::new(
+                        session_id.0,
+                    )))
+                    .block_task()
+                    .await
+                    .map(|_| ())
+                    .map_err(map_acp_error),
+                SessionListConnection::V2(connection, dispatch_tx) => {
+                    super::AcpV2Connection::scoped_request(
+                        &connection,
+                        &dispatch_tx,
+                        acp_v2::DeleteSessionRequest::new(session_id),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            };
+            match response {
+                Ok(()) => {}
+                Err(error) if super::is_resource_not_found(&error) => {}
+                Err(error) => return Err(error),
             }
             updates_tx
                 .try_send(acp_thread::SessionListUpdate::Refresh)
@@ -377,7 +613,37 @@ impl AgentSessionList for AcpSessionList {
         &self,
         _cx: &mut App,
     ) -> Option<async_channel::Receiver<acp_thread::SessionListUpdate>> {
+        if matches!(self.connection, SessionListConnection::V2(..))
+            && !(self.notifies_changes
+                || self.supports_session_state
+                || self.supports_groups
+                || self.supports_archive
+                || self.supports_session_attributes)
+        {
+            return None;
+        }
         Some(self.updates_rx.clone())
+    }
+
+    fn notifies_changes(&self) -> bool {
+        self.notifies_changes
+    }
+
+    fn supports_session_state(&self) -> bool {
+        self.supports_session_state
+    }
+
+    fn supports_archive(&self) -> bool {
+        self.supports_archive
+    }
+
+    fn set_session_archived(
+        &self,
+        session_id: &acp_v2::SessionId,
+        archived: bool,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        self.send_archive_request(session_id, archived, cx)
     }
 
     fn notify_refresh(&self) {
@@ -516,6 +782,36 @@ fn client_builder(
             on_notification!(handle_complete_elicitation),
             agent_client_protocol::on_receive_notification!(),
         )
+        .on_receive_notification(
+            on_notification!(handle_sessions_changed),
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            on_notification!(handle_groups_changed),
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            {
+                let dispatch_sender = dispatch_sender.clone();
+                async move |message: UntypedMessage, connection: ConnectionTo<Agent>| {
+                    if message.method() != acp_thread::SESSION_STATE_NOTIFICATION_METHOD {
+                        return Ok(Handled::No {
+                            message: (message, connection),
+                            retry: false,
+                        });
+                    }
+                    if let Some(notification) = session_state::parse_notification(&message) {
+                        enqueue_notification(
+                            &dispatch_sender,
+                            notification,
+                            handle_session_state_notification,
+                        );
+                    }
+                    Ok(Handled::Yes)
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
 }
 
 fn client_capabilities_for_agent(agent_id: &AgentId) -> acp::ClientCapabilities {
@@ -606,6 +902,7 @@ impl AcpConnection {
 
         let client_session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>> =
             Rc::new(RefCell::new(None));
+        let session_state = Rc::new(RefCell::new(SessionStateExtension::default()));
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let client_capabilities = client_capabilities_for_agent(&agent_id);
 
@@ -619,6 +916,7 @@ impl AcpConnection {
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates,
+            session_state: session_state.clone(),
         };
         let (mut runtime, shutdown) = runtime::ClientRuntime::new(dispatch_context, cx);
         let dispatch_tx = runtime.sender();
@@ -683,6 +981,12 @@ impl AcpConnection {
             return Err(UnsupportedVersion.into());
         }
 
+        let steering_supported = steering_advertised(response.meta.as_ref());
+        let reports_session_state = session_state::advertises(&response.agent_capabilities);
+        session_state
+            .borrow_mut()
+            .set_enabled(reports_session_state);
+
         let wait_task = runtime::watch_process(
             status_fut,
             drained,
@@ -717,11 +1021,13 @@ impl AcpConnection {
             .list
             .is_some()
         {
-            let list = Rc::new(AcpSessionList::new(
-                connection.clone(),
-                sessions.clone(),
-                agent_supports_delete,
-            ));
+            let mut list =
+                AcpSessionList::new(connection.clone(), sessions.clone(), agent_supports_delete);
+            list.configure_extensions(
+                response.agent_capabilities.meta.as_ref(),
+                response.meta.as_ref(),
+            );
+            let list = Rc::new(list);
             *client_session_list.borrow_mut() = Some(list.clone());
             Some(list)
         } else {
@@ -771,6 +1077,8 @@ impl AcpConnection {
             sessions,
             pending_sessions: RefCell::new(HashMap::default()),
             agent_capabilities: response.agent_capabilities,
+            steering_supported,
+            session_steering: RefCell::new(HashMap::default()),
             accepts_subagent_updates,
             request_elicitations,
             defaults,
@@ -782,6 +1090,7 @@ impl AcpConnection {
             _wait_task: wait_task,
             _stderr_task: stderr_task,
             _child: Some(child),
+            session_state,
         };
         cx.update(|cx| result.refresh_auth_status(cx));
         Ok(result)
@@ -804,6 +1113,7 @@ impl AcpConnection {
         io_task: Task<()>,
         dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
         dispatch_task: Task<()>,
+        session_state: Rc<RefCell<SessionStateExtension>>,
         cx: &mut App,
     ) -> Self {
         let agent_id = AgentId::new("test");
@@ -821,6 +1131,8 @@ impl AcpConnection {
             auth_status: None,
             agent_server_store,
             agent_capabilities,
+            steering_supported: false,
+            session_steering: RefCell::new(HashMap::default()),
             accepts_subagent_updates,
             request_elicitations,
             defaults,
@@ -836,6 +1148,7 @@ impl AcpConnection {
             dispatch_tx,
             _wait_task: Task::ready(()),
             _stderr_task: Task::ready(()).shared(),
+            session_state,
         }
     }
 
@@ -905,6 +1218,8 @@ impl AcpConnection {
                 return;
             }
             sessions.remove(session_id);
+            self.session_steering.borrow_mut().remove(session_id);
+
             sessions
                 .extract_if(|_, session| session.subagent_root.as_ref() == Some(session_id))
                 .filter_map(|(_, session)| session.thread.upgrade())
@@ -1090,6 +1405,9 @@ impl AcpConnection {
                 cx,
             )
         });
+        if self.session_state.borrow().enabled() {
+            thread.update(cx, |thread, cx| thread.enable_reported_activity(cx));
+        }
         let replay =
             replays_history.then(|| Rc::new(RefCell::new(super::SessionReplay::default())));
         self.register_session(
@@ -1132,6 +1450,18 @@ impl AcpConnection {
                     let Some(connection_state) = this.upgrade() else {
                         return Ok(());
                     };
+                    let interactivity = response
+                        .as_ref()
+                        .map(|response| response.interactivity.clone())
+                        .unwrap_or_default();
+                    let response_session_state = response
+                        .as_ref()
+                        .ok()
+                        .and_then(|response| response.session_state.clone());
+                    let response_steering = response
+                        .as_ref()
+                        .ok()
+                        .and_then(|response| response.steering);
                     let (modes, config_options) = match response
                         .and_then(|response| config_state(response.modes, response.config_options))
                     {
@@ -1144,7 +1474,7 @@ impl AcpConnection {
                         }
                     };
 
-                    if thread.upgrade().is_some() {
+                    if let Some(loaded_thread) = thread.upgrade() {
                         {
                             let mut sessions = connection_state.sessions.borrow_mut();
                             let Some(session) = sessions
@@ -1159,6 +1489,36 @@ impl AcpConnection {
                             };
                             session.session_modes = modes;
                             session.config_options = config_options;
+                            connection_state.session_steering.borrow_mut().insert(
+                                session_id.clone(),
+                                response_steering.unwrap_or(connection_state.steering_supported),
+                            );
+                        }
+                        loaded_thread
+                            .update(cx, |thread, cx| thread.set_interactivity(interactivity, cx));
+                        let reports_session_state =
+                            connection_state.session_state.borrow().enabled();
+                        if reports_session_state {
+                            let pending = connection_state
+                                .session_state
+                                .borrow_mut()
+                                .take_pending(&session_id);
+                            loaded_thread.update(cx, |thread, cx| {
+                                match response_session_state {
+                                    Some(snapshot) => {
+                                        thread.apply_session_state_snapshot(snapshot, cx).log_err();
+                                    }
+                                    None => thread.mark_session_state_unknown(cx),
+                                }
+                                if let Some(pending) = pending {
+                                    match pending {
+                                        Some(snapshot) => {
+                                            thread.apply_live_session_state(snapshot, cx).log_err();
+                                        }
+                                        None => thread.mark_session_state_unknown(cx),
+                                    }
+                                }
+                            });
                         }
                         if let Some(replay) = replay {
                             replay.borrow_mut().finished = true;
@@ -1360,7 +1720,10 @@ fn emit_load_error_to_all_sessions(
 
     for thread in threads {
         thread
-            .update(cx, |thread, cx| thread.emit_load_error(error.clone(), cx))
+            .update(cx, |thread, cx| {
+                thread.emit_load_error(error.clone(), cx);
+                thread.mark_session_state_unknown(cx);
+            })
             .ok();
     }
 }
@@ -1417,6 +1780,24 @@ impl AgentConnection for AcpConnection {
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        self.new_session_with_attributes(project, work_dirs, Default::default(), cx)
+    }
+
+    fn new_session_with_attributes(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        attributes: acp_thread::SessionAttributes,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        if !attributes.is_empty()
+            && !self
+                .session_list
+                .as_ref()
+                .is_some_and(|list| list.supports_session_attributes)
+        {
+            return Task::ready(Err(anyhow!("initial session attributes not supported")));
+        }
         let directories = match self.session_directories_from_work_dirs(&work_dirs) {
             Ok(directories) => directories,
             Err(error) => return Task::ready(Err(error)),
@@ -1429,9 +1810,14 @@ impl AgentConnection for AcpConnection {
             let (response_sender, response_received) = futures::channel::oneshot::channel();
             let (registered, registration_finished) = futures::channel::oneshot::channel();
             let mut request = directories.into_new_session_request(mcp_servers);
+            if !attributes.is_empty() {
+                request.meta = Some(acp::Meta::from_iter([(
+                    "gorynych/attributes".into(),
+                    serde_json::Value::Object(attributes),
+                )]));
+            }
             if sends_initial_config_options {
-                // The default-application pass below still runs, so defaults the agent ignored
-                // here (for example, ones that depend on another option) get another chance.
+                // Defaults ignored here can still be applied after the agent responds.
                 request = request.config_options(self.defaults.initial_config_options());
             }
             let request = self.connection.prepare_request(request);
@@ -1486,6 +1872,9 @@ impl AgentConnection for AcpConnection {
                 .context("ACP new-session response callback was cancelled")?
                 .map_err(map_acp_error)?;
 
+            let response_session_state =
+                acp_thread::SessionStateSnapshot::from_meta(response.meta.as_ref());
+            let response_steering = steering_session_override(response.meta.as_ref());
             let (modes, config_options) = config_state(response.modes, response.config_options)?;
 
             let default_mode = self.defaults.mode();
@@ -1560,7 +1949,32 @@ impl AgentConnection for AcpConnection {
                 )
             });
 
+            let reports_session_state = self.session_state.borrow().enabled();
+            if reports_session_state {
+                let pending = self.session_state.borrow_mut().take_pending(&session_id);
+                thread.update(cx, |thread, cx| {
+                    thread.enable_reported_activity(cx);
+                    match response_session_state {
+                        Some(snapshot) => {
+                            thread.apply_session_state_snapshot(snapshot, cx).log_err();
+                        }
+                        None => thread.mark_session_state_unknown(cx),
+                    }
+                    if let Some(pending) = pending {
+                        match pending {
+                            Some(snapshot) => {
+                                thread.apply_live_session_state(snapshot, cx).log_err();
+                            }
+                            None => thread.mark_session_state_unknown(cx),
+                        }
+                    }
+                });
+            }
+
             cx.update(|cx| {
+                self.session_steering.borrow_mut().insert(
+                    session_id.clone(), response_steering.unwrap_or(self.steering_supported)
+                );
                 self.register_session(
                     session_id,
                     &thread,
@@ -1631,8 +2045,14 @@ impl AgentConnection for AcpConnection {
                     )
                     .await?;
                     Ok(SessionConfigResponse {
+                        steering: steering_session_override(response.meta.as_ref()),
                         modes: response.modes,
                         config_options: response.config_options,
+                        interactivity: interactivity_from_meta(response.meta.as_ref())
+                            .unwrap_or_default(),
+                        session_state: acp_thread::SessionStateSnapshot::from_meta(
+                            response.meta.as_ref(),
+                        ),
                     })
                 })
             },
@@ -1675,8 +2095,14 @@ impl AgentConnection for AcpConnection {
                     )
                     .await?;
                     Ok(SessionConfigResponse {
+                        steering: steering_session_override(response.meta.as_ref()),
                         modes: response.modes,
                         config_options: response.config_options,
+                        interactivity: interactivity_from_meta(response.meta.as_ref())
+                            .unwrap_or_default(),
+                        session_state: acp_thread::SessionStateSnapshot::from_meta(
+                            response.meta.as_ref(),
+                        ),
                     })
                 })
             },
@@ -1773,6 +2199,41 @@ impl AgentConnection for AcpConnection {
 
     fn validate_prompt_content(&self, content: &[acp_v2::ContentBlock]) -> Result<()> {
         acp_thread::content::validate_prompt_content_for_v1(content)
+    }
+
+    fn supports_steering(&self, session_id: &acp_v2::SessionId, _cx: &App) -> bool {
+        self.sessions
+            .borrow()
+            .get(session_id)
+            .is_some_and(|session| session.subagent_root.is_none())
+            && self
+                .session_steering
+                .borrow()
+                .get(session_id)
+                .copied()
+                .unwrap_or(self.steering_supported)
+    }
+
+    fn steer(
+        &self,
+        session_id: &acp_v2::SessionId,
+        content: Vec<acp_v2::ContentBlock>,
+        prompt_id: SharedString,
+        cx: &App,
+    ) -> Task<Result<SteeringOutcome, SteeringError>> {
+        if !self.supports_steering(session_id, cx) {
+            return Task::ready(Err(SteeringError::Refused(anyhow!(
+                "This session does not support steering"
+            ))));
+        }
+        let request = match steering_request(session_id, content, prompt_id.as_ref()) {
+            Ok(request) => request,
+            Err(error) => return Task::ready(Err(SteeringError::Refused(error))),
+        };
+        let connection = self.connection.clone();
+        cx.foreground_executor().spawn(async move {
+            steering_response(connection.send_request(request).block_task().await)
+        })
     }
 
     fn prompt(
@@ -2465,6 +2926,7 @@ pub mod test_support {
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates: false,
+            session_state: Rc::new(RefCell::new(SessionStateExtension::from_enabled(false))),
         };
         let dispatch_task = cx.spawn({
             let mut dispatch_rx = dispatch_rx;
@@ -2489,6 +2951,7 @@ pub mod test_support {
                 client_io_task,
                 dispatch_tx,
                 dispatch_task,
+                Rc::new(RefCell::new(SessionStateExtension::from_enabled(false))),
                 cx,
             )
         });
@@ -2605,9 +3068,293 @@ mod tests {
 
     use super::super::*;
     use super::*;
+
+    #[test]
+    fn steering_requires_explicit_connection_support_and_honors_session_override() {
+        let supported = serde_json::from_value::<acp::Meta>(
+            serde_json::json!({"steering": {"supported": true}}),
+        )
+        .expect("metadata");
+        assert!(steering_advertised(Some(&supported)));
+        assert!(!steering_advertised(None));
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"steering": {"supported": false}}),
+            serde_json::json!({"steering": {"supported": "true"}}),
+        ] {
+            let meta = serde_json::from_value::<acp::Meta>(value).expect("metadata");
+            assert!(!steering_advertised(Some(&meta)));
+        }
+        assert_eq!(steering_session_override(None), None);
+        for enabled in [true, false] {
+            let meta = serde_json::from_value::<acp::Meta>(
+                serde_json::json!({"gorynych/steering": enabled}),
+            )
+            .expect("session metadata");
+            assert_eq!(steering_session_override(Some(&meta)), Some(enabled));
+        }
+    }
+
+    #[test]
+    fn steering_wire_preserves_content_and_requires_a_prompt_when_idle() {
+        let request = steering_request(
+            &acp_v2::SessionId::new("session"),
+            vec!["follow up".into()],
+            "correlation",
+        )
+        .expect("request");
+        assert_eq!(request.method, "_session/steering");
+        assert_eq!(
+            request.params,
+            serde_json::json!({
+                "sessionId": "session", "prompt": [{"type": "text", "text": "follow up"}],
+                "_meta": {"steering": {"idleBehavior": "promptRequired"}, "gorynych/promptId": "correlation"}
+            })
+        );
+    }
+
+    #[test]
+    fn steering_unknown_results_and_transport_failures_never_confirm_non_delivery() {
+        for outcome in ["injected", "startedNewTurn"] {
+            assert_eq!(
+                steering_response(Ok(serde_json::json!({"outcome": outcome}))).expect("accepted"),
+                SteeringOutcome::Injected
+            );
+        }
+        for outcome in ["promptRequired", "noActiveTurn"] {
+            assert_eq!(
+                steering_response(Ok(serde_json::json!({"outcome": outcome}))).expect("idle"),
+                SteeringOutcome::PromptRequired
+            );
+        }
+        for response in [
+            serde_json::json!({}),
+            serde_json::json!({"outcome": "failed"}),
+            serde_json::json!({"outcome": false}),
+        ] {
+            assert!(matches!(
+                steering_response(Ok(response)),
+                Err(SteeringError::DeliveryUnknown(_))
+            ));
+        }
+        for code in [-32603, -32000, -32600] {
+            assert!(matches!(
+                steering_response(Err(agent_client_protocol::Error::new(code, "unknown"))),
+                Err(SteeringError::DeliveryUnknown(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn steering_only_verified_refusals_allow_ordinary_queue_delivery() {
+        for code in [-32601, -32602] {
+            assert!(matches!(
+                steering_response(Err(agent_client_protocol::Error::new(code, "refused"))),
+                Err(SteeringError::Refused(_))
+            ));
+        }
+        for reason in ["notSupported", "turnNotSteerable"] {
+            assert!(matches!(
+                steering_response(Err(agent_client_protocol::Error::new(-32600, "refused")
+                    .data(serde_json::json!({"gorynych/steerRefused": reason})))),
+                Err(SteeringError::Refused(_))
+            ));
+        }
+        assert!(matches!(
+            steering_response(Err(agent_client_protocol::Error::new(-32600, "unknown")
+                .data(serde_json::json!({"gorynych/steerRefused": "future"})))),
+            Err(SteeringError::DeliveryUnknown(_))
+        ));
+    }
     use futures::StreamExt as _;
     use project::agent_server_store::AgentServerCommand;
     use settings::Settings as _;
+
+    #[gpui::test]
+    async fn new_session_sends_initial_group_attributes(cx: &mut gpui::TestAppContext) {
+        init_settings_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/", serde_json::json!({"a": {}})).await;
+        let project = project::Project::test(fs, [std::path::Path::new("/a")], cx).await;
+        let mut harness = test_support::connect_fake_acp_connection(project.clone(), cx).await;
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let (request_sender, request_receiver) = futures::channel::oneshot::channel();
+        let sender = Arc::new(Mutex::new(Some(request_sender)));
+        let _agent_task = cx.background_spawn(
+            Agent
+                .v1()
+                .name("group-draft-agent")
+                .on_receive_request(
+                    async move |request: acp::NewSessionRequest, responder, _cx| {
+                        if let Some(sender) = sender.lock().expect("sender").take() {
+                            sender.send(request.meta).ok();
+                        }
+                        responder.respond(acp::NewSessionResponse::new("group-draft"))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport),
+        );
+        let (connection_sender, connection_receiver) = futures::channel::oneshot::channel();
+        let _client_task = cx.background_spawn(connect_client_future(
+            "group-draft-client",
+            client_transport,
+            harness.connection.dispatch_tx.clone(),
+            connection_sender,
+            futures::future::pending(),
+        ));
+        let connection = connection_receiver.await.expect("SDK connection");
+        let mut list = AcpSessionList::new(
+            connection.clone(),
+            harness.connection.sessions.clone(),
+            false,
+        );
+        list.supports_session_attributes = true;
+        let harness_connection =
+            Rc::get_mut(&mut harness.connection).expect("sole connection owner");
+        harness_connection.connection = connection;
+        harness_connection.session_list = Some(Rc::new(list));
+        let attributes = acp_thread::SessionAttributes::from_iter([(
+            "gorynych/group".into(),
+            serde_json::json!({"projectKey":"project", "groupId":"group"}),
+        )]);
+        cx.update(|cx| {
+            harness.connection.clone().new_session_with_attributes(
+                project,
+                PathList::new(&[std::path::PathBuf::from("/a")]),
+                attributes.clone(),
+                cx,
+            )
+        })
+        .await
+        .expect("new grouped session");
+        let meta = request_receiver
+            .await
+            .expect("request observed")
+            .expect("initial meta");
+        assert_eq!(
+            meta.get("gorynych/attributes"),
+            Some(&serde_json::Value::Object(attributes))
+        );
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn steering_uses_the_sdk_transport_and_session_capability(cx: &mut gpui::TestAppContext) {
+        init_settings_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/", serde_json::json!({"a": {}})).await;
+        let project = project::Project::test(fs, [std::path::Path::new("/a")], cx).await;
+        let mut harness = test_support::connect_fake_acp_connection(project.clone(), cx).await;
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let (request_sender, request_receiver) = futures::channel::oneshot::channel();
+        let request_sender = Arc::new(Mutex::new(Some(request_sender)));
+        let _agent_io_task = cx.background_spawn(
+            Agent
+                .v1()
+                .name("steering-test-agent")
+                .on_receive_request(
+                    async move |_request: acp::NewSessionRequest, responder, _cx| {
+                        let mut response = acp::NewSessionResponse::new("steering-session");
+                        response.meta = Some(
+                            serde_json::from_value(serde_json::json!({"gorynych/steering": true}))
+                                .expect("session metadata"),
+                        );
+                        responder.respond(response)
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: UntypedMessage, responder, _cx| {
+                        request_sender
+                            .lock()
+                            .expect("sender lock")
+                            .take()
+                            .expect("one steering request")
+                            .send(request)
+                            .expect("request observer");
+                        responder.respond(serde_json::json!({"outcome": "injected"}))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport),
+        );
+        let (connection_sender, connection_receiver) = futures::channel::oneshot::channel();
+        let _client_io_task = cx.background_spawn(connect_client_future(
+            "steering-test-client",
+            client_transport,
+            harness.connection.dispatch_tx.clone(),
+            connection_sender,
+            futures::future::pending(),
+        ));
+        Rc::get_mut(&mut harness.connection)
+            .expect("sole connection owner")
+            .connection = connection_receiver.await.expect("SDK connection");
+        assert!(!harness.connection.steering_supported);
+        let thread = cx
+            .update(|cx| {
+                harness.connection.clone().new_session(
+                    project,
+                    PathList::new(&[std::path::PathBuf::from("/a")]),
+                    cx,
+                )
+            })
+            .await
+            .expect("new session");
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        assert!(cx.update(|cx| harness.connection.supports_steering(&session_id, cx)));
+        assert!(!cx.update(|cx| {
+            harness
+                .connection
+                .supports_steering(&acp_v2::SessionId::new("unknown"), cx)
+        }));
+        let result = cx
+            .update(|cx| {
+                harness.connection.steer(
+                    &session_id,
+                    vec!["wire follow up".into()],
+                    "correlation".into(),
+                    cx,
+                )
+            })
+            .await
+            .expect("accepted steering");
+        assert_eq!(result, SteeringOutcome::Injected);
+        let request = request_receiver.await.expect("observed SDK request");
+        assert_eq!(request.method, "_session/steering");
+        assert_eq!(request.params["sessionId"], "steering-session");
+        assert_eq!(request.params["prompt"][0]["text"], "wire follow up");
+        assert_eq!(
+            request.params["_meta"]["steering"]["idleBehavior"],
+            "promptRequired"
+        );
+        assert_eq!(request.params["_meta"]["gorynych/promptId"], "correlation");
+        harness
+            .connection
+            .session_steering
+            .borrow_mut()
+            .insert(session_id.clone(), false);
+        assert!(!cx.update(|cx| harness.connection.supports_steering(&session_id, cx)));
+        assert!(matches!(
+            cx.update(|cx| harness.connection.steer(
+                &session_id,
+                vec!["must not send".into()],
+                "refused".into(),
+                cx,
+            ))
+            .await,
+            Err(SteeringError::Refused(_))
+        ));
+        harness
+            .connection
+            .remove_session(&session_id, thread.entity_id(), &mut cx.to_async());
+        assert!(
+            !harness
+                .connection
+                .session_steering
+                .borrow()
+                .contains_key(&session_id)
+        );
+    }
 
     #[test]
     fn test_auth_error_mapping_retains_sdk_record_and_description() {
@@ -5981,6 +6728,7 @@ mod tests {
                         default_mode: None,
                         default_config_options: HashMap::default(),
                         favorite_config_option_values: HashMap::default(),
+                        auto_import_sessions: None,
                     }
                     .into(),
                 )])),
@@ -6739,6 +7487,7 @@ mod tests {
                             AgentConfigOptionValue::from("config-value"),
                         )]),
                         favorite_config_option_values: HashMap::default(),
+                        auto_import_sessions: None,
                     }
                     .into(),
                 )])),
@@ -6809,6 +7558,7 @@ mod tests {
                                 Ok(SessionConfigResponse {
                                     modes: None,
                                     config_options: Some(returned),
+                                    ..Default::default()
                                 })
                             }
                             .boxed_local()
@@ -7160,6 +7910,7 @@ mod tests {
                             Ok(SessionConfigResponse {
                                 modes: None,
                                 config_options: Some(initial_options),
+                                ..Default::default()
                             })
                         }
                         .boxed_local()
@@ -7209,6 +7960,7 @@ mod tests {
                             Ok(SessionConfigResponse {
                                 modes: None,
                                 config_options: Some(replacement_options),
+                                ..Default::default()
                             })
                         }
                         .boxed_local()
@@ -7402,6 +8154,7 @@ mod tests {
                 client_io_task,
                 mpsc::unbounded().0,
                 Task::ready(()),
+                Rc::new(RefCell::new(SessionStateExtension::from_enabled(false))),
                 cx,
             )
         });
@@ -7943,6 +8696,50 @@ exit 7
         Arc<std::sync::Mutex<Option<async_channel::Receiver<()>>>>,
         Task<anyhow::Result<()>>,
     ) {
+        connect_fake_agent_with_options(
+            close_session_gate,
+            agent_sender,
+            new_session_behavior,
+            subagent_load_behavior,
+            false,
+            cx,
+        )
+        .await
+    }
+
+    async fn connect_fake_agent_with_session_state(
+        agent_sender: Option<futures::channel::oneshot::Sender<ConnectionTo<Client>>>,
+        new_session_behavior: Option<NewSessionTestBehavior>,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Rc<AcpConnection>,
+        Entity<project::Project>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<acp::SessionUpdate>>>,
+        Arc<std::sync::Mutex<Option<async_channel::Receiver<()>>>>,
+        Task<anyhow::Result<()>>,
+    ) {
+        connect_fake_agent_with_options(None, agent_sender, new_session_behavior, None, true, cx)
+            .await
+    }
+
+    async fn connect_fake_agent_with_options(
+        close_session_gate: Option<async_channel::Receiver<()>>,
+        agent_sender: Option<futures::channel::oneshot::Sender<ConnectionTo<Client>>>,
+        new_session_behavior: Option<NewSessionTestBehavior>,
+        subagent_load_behavior: Option<SubagentLoadTestBehavior>,
+        session_state: bool,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Rc<AcpConnection>,
+        Entity<project::Project>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<acp::SessionUpdate>>>,
+        Arc<std::sync::Mutex<Option<async_channel::Receiver<()>>>>,
+        Task<anyhow::Result<()>>,
+    ) {
         cx.update(|cx| {
             let store = settings::SettingsStore::test(cx);
             cx.set_global(store);
@@ -7961,6 +8758,9 @@ exit 7
         let close_session_gate = Arc::new(std::sync::Mutex::new(close_session_gate));
         let new_session_behavior = Arc::new(Mutex::new(new_session_behavior));
         let accepts_subagent_updates = subagent_load_behavior.is_some();
+        let session_state_extension = Rc::new(RefCell::new(SessionStateExtension::from_enabled(
+            session_state,
+        )));
         let after_load_response = Arc::new(std::sync::Mutex::new(
             subagent_load_behavior
                 .map(|behavior| behavior.after_load_response)
@@ -7974,6 +8774,19 @@ exit 7
         let client_session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>> =
             Rc::new(RefCell::new(None));
 
+        let mut agent_capabilities = acp::AgentCapabilities::default()
+            .load_session(true)
+            .session_capabilities(
+                acp::SessionCapabilities::default().close(acp::SessionCloseCapabilities::new()),
+            );
+        if session_state {
+            agent_capabilities = agent_capabilities.meta(acp::Meta::from_iter([(
+                acp_thread::SESSION_STATE_META_KEY.into(),
+                1.into(),
+            )]));
+        }
+        let initialize_capabilities = agent_capabilities.clone();
+
         // Build the fake agent side. It handles the requests issued by
         // `AcpConnection` during the test and tracks load/close counts.
         let agent_future = Agent
@@ -7982,14 +8795,8 @@ exit 7
             .on_receive_request(
                 async move |req: acp::InitializeRequest, responder, _cx| {
                     responder.respond(
-                        acp::InitializeResponse::new(req.protocol_version).agent_capabilities(
-                            acp::AgentCapabilities::default()
-                                .load_session(true)
-                                .session_capabilities(
-                                    acp::SessionCapabilities::default()
-                                        .close(acp::SessionCloseCapabilities::new()),
-                                ),
-                        ),
+                        acp::InitializeResponse::new(req.protocol_version)
+                            .agent_capabilities(initialize_capabilities.clone()),
                     )
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -8169,6 +8976,8 @@ exit 7
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates,
+            session_state: session_state_extension.clone(),
+
             auth_status: Default::default(),
         };
         // `TestAppContext::spawn` hands out an `AsyncApp` by value, whereas the
@@ -8199,6 +9008,7 @@ exit 7
                 client_io_task,
                 dispatch_tx,
                 dispatch_task,
+                session_state_extension.clone(),
                 cx,
             )
         });
@@ -8556,6 +9366,7 @@ exit 7
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates: false,
+            session_state: Rc::new(RefCell::new(SessionStateExtension::from_enabled(false))),
         };
         let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded::<ForegroundWork>();
         let dispatch_task = cx.spawn(move |mut cx| async move {
@@ -8713,6 +9524,7 @@ exit 7
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates,
+            session_state: Rc::new(RefCell::new(SessionStateExtension::from_enabled(false))),
         };
         let parent_id = parent_session_id.0.to_string();
 
@@ -8931,6 +9743,287 @@ exit 7
         );
     }
 
+    fn session_state_meta(state: &str, epoch: &str, revision: u64) -> acp::Meta {
+        acp::Meta::from_iter([(
+            acp_thread::SESSION_STATE_META_KEY.into(),
+            serde_json::json!({
+                "state": state,
+                "epoch": epoch,
+                "revision": revision,
+            }),
+        )])
+    }
+
+    fn send_session_state(agent: &ConnectionTo<Client>, payload: serde_json::Value) {
+        agent
+            .send_notification(
+                agent_client_protocol::UntypedMessage::new(
+                    acp_thread::SESSION_STATE_NOTIFICATION_METHOD,
+                    payload,
+                )
+                .expect("session-state notification"),
+            )
+            .expect("send session-state notification");
+    }
+
+    #[gpui::test]
+    async fn session_state_notifications_reconcile_with_snapshots(cx: &mut gpui::TestAppContext) {
+        use acp_thread::{
+            ForegroundActivity, ReportedSessionState, SessionStateSnapshot, ThreadStatus,
+        };
+
+        let (agent_sender, agent_receiver) = futures::channel::oneshot::channel();
+        let (connection, project, _, _, _, _, _keep_agent_alive) =
+            connect_fake_agent_with_session_state(Some(agent_sender), None, cx).await;
+        let agent = agent_receiver.await.expect("fake agent handle");
+        let session_id = acp_v2::SessionId::new("session-state");
+        let thread = cx
+            .update(|cx| {
+                connection.clone().load_session(
+                    session_id.clone(),
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("load session");
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.uses_reported_activity());
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Unconfirmed,
+                "a missing load snapshot is unknown, not idle"
+            );
+        });
+
+        send_session_state(
+            &agent,
+            serde_json::json!({
+                "sessionId": "session-state",
+                "state": "running",
+                "epoch": "conductor",
+                "revision": 2,
+            }),
+        );
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+        });
+
+        send_session_state(
+            &agent,
+            serde_json::json!({
+                "sessionId": "session-state",
+                "state": "requires_action",
+                "epoch": "conductor",
+                "revision": 3,
+            }),
+        );
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::RequiresAction
+            );
+        });
+
+        send_session_state(
+            &agent,
+            serde_json::json!({
+                "sessionId": "session-state",
+                "state": "idle",
+                "epoch": "conductor",
+                "revision": 1,
+            }),
+        );
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::RequiresAction,
+                "an older revision must not replace the current snapshot"
+            );
+        });
+
+        // The bridge may restart its service without resetting this client's
+        // transport: a live epoch replaces the old one even with a lower revision.
+        send_session_state(
+            &agent,
+            serde_json::json!({
+                "sessionId": "session-state",
+                "state": "idle",
+                "epoch": "next-conductor",
+                "revision": 1,
+            }),
+        );
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.status(), ThreadStatus::Idle);
+        });
+
+        send_session_state(
+            &agent,
+            serde_json::json!({
+                "sessionId": "session-state",
+                "state": "requires_action",
+                "epoch": "conductor",
+                "revision": 4,
+            }),
+        );
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            assert!(
+                !thread
+                    .apply_session_state_snapshot(
+                        SessionStateSnapshot {
+                            state: ReportedSessionState::RequiresAction,
+                            epoch: "conductor".into(),
+                            revision: 4,
+                            background: None,
+                            background_known: None,
+                            background_malformed: false,
+                            background_known_malformed: false,
+                        },
+                        cx,
+                    )
+                    .expect("stale response snapshot")
+            );
+        });
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.status(),
+                ThreadStatus::Idle,
+                "late live updates and responses from a retired epoch must not roll it back"
+            );
+        });
+
+        send_session_state(
+            &agent,
+            serde_json::json!({
+                "sessionId": "session-state",
+                "state": "not_a_state",
+                "epoch": "next-conductor",
+                "revision": 2,
+            }),
+        );
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Unconfirmed
+            );
+        });
+
+        // A malformed snapshot does not advance the revision, so the exact
+        // previously accepted snapshot restores confirmation.
+        send_session_state(
+            &agent,
+            serde_json::json!({
+                "sessionId": "session-state",
+                "state": "idle",
+                "epoch": "next-conductor",
+                "revision": 1,
+            }),
+        );
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.status(), ThreadStatus::Idle);
+        });
+
+        send_session_state(
+            &agent,
+            serde_json::json!({
+                "sessionId": "session-state",
+                "state": "running",
+                "epoch": "next-conductor",
+                "revision": 2,
+            }),
+        );
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+        });
+    }
+
+    #[gpui::test]
+    async fn session_state_new_session_response_snapshot_is_current(cx: &mut gpui::TestAppContext) {
+        use acp_thread::ThreadStatus;
+
+        let (received, request_received) = async_channel::bounded(1);
+        let (respond, response_released) = async_channel::bounded(1);
+        let (connection, project, _, _, _, _, _keep_agent_alive) =
+            connect_fake_agent_with_session_state(
+                None,
+                Some(NewSessionTestBehavior {
+                    received,
+                    respond: response_released,
+                    updates: Vec::new(),
+                }),
+                cx,
+            )
+            .await;
+        let creation = cx.update(|cx| {
+            connection.clone().new_session(
+                project,
+                PathList::new(&[std::path::Path::new("/a")]),
+                cx,
+            )
+        });
+        request_received.recv().await.expect("new-session request");
+        respond
+            .try_send(Ok(acp::NewSessionResponse::new(acp::SessionId::new(
+                "stateful",
+            ))
+            .meta(session_state_meta("running", "conductor", 7))))
+            .expect("release new-session response");
+        let thread = creation.await.expect("new session");
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+        });
+    }
+
+    #[gpui::test]
+    async fn session_state_without_the_capability_keeps_v1_activity(cx: &mut gpui::TestAppContext) {
+        use acp_thread::ThreadStatus;
+
+        let (agent_sender, agent_receiver) = futures::channel::oneshot::channel();
+        let (connection, project, _, _, _, _, _keep_agent_alive) =
+            connect_fake_agent_with_handle(None, Some(agent_sender), cx).await;
+        let agent = agent_receiver.await.expect("fake agent handle");
+        let thread = cx
+            .update(|cx| {
+                connection.clone().load_session(
+                    acp_v2::SessionId::new("plain"),
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("load session");
+        send_session_state(
+            &agent,
+            serde_json::json!({
+                "sessionId": "plain",
+                "state": "running",
+                "epoch": "conductor",
+                "revision": 1,
+            }),
+        );
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert!(!thread.uses_reported_activity());
+            assert_eq!(
+                thread.status(),
+                ThreadStatus::Idle,
+                "an agent without the capability must keep normal v1 activity"
+            );
+        });
+    }
+
     #[gpui::test]
     async fn disconnect_cleanup_runs_once_for_both_completion_paths(cx: &mut gpui::TestAppContext) {
         let context = ClientContext {
@@ -8941,6 +10034,7 @@ exit 7
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates: false,
+            session_state: Rc::new(RefCell::new(SessionStateExtension::from_enabled(false))),
         };
         let (sender, mut receiver) = mpsc::unbounded::<ForegroundWork>();
         let cleanup = settle_after_disconnect(sender.clone()).boxed().shared();
@@ -9650,6 +10744,229 @@ exit 7
         );
     }
 
+    #[gpui::test]
+    async fn test_load_session_replays_chunks_by_message_id(cx: &mut gpui::TestAppContext) {
+        use acp_thread::{AgentThreadEntry, AssistantMessageChunk};
+
+        let (
+            connection,
+            project,
+            _load_count,
+            _close_count,
+            load_session_updates,
+            _load_session_gate,
+            _keep_agent_alive,
+        ) = connect_fake_agent(None, cx).await;
+        let chunk = |text: &str, message_id: &str| {
+            acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(text)))
+                .message_id(message_id)
+        };
+        *load_session_updates
+            .lock()
+            .expect("load_session_updates mutex poisoned") = vec![
+            acp::SessionUpdate::UserMessageChunk(chunk("First prompt", "user-1")),
+            acp::SessionUpdate::UserMessageChunk(chunk("Second prompt", "user-2")),
+            acp::SessionUpdate::AgentThoughtChunk(chunk("Thinking", "agent-1")),
+            acp::SessionUpdate::AgentMessageChunk(chunk("Answer ", "agent-1")),
+            acp::SessionUpdate::AgentMessageChunk(chunk("done", "agent-1")),
+            acp::SessionUpdate::AgentMessageChunk(chunk("Follow-up", "agent-2")),
+        ];
+
+        let thread = cx
+            .update(|cx| {
+                connection.clone().load_session(
+                    acp_v2::SessionId::new("session-message-ids"),
+                    project.clone(),
+                    util::path_list::PathList::new(&[std::path::Path::new("/a")]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("load_session failed");
+        cx.run_until_parked();
+
+        let entries = thread.read_with(cx, |thread, cx| {
+            thread
+                .entries()
+                .iter()
+                .map(|entry| match entry {
+                    AgentThreadEntry::UserMessage(message) => {
+                        vec![format!("user: {}", message.content.to_markdown(cx))]
+                    }
+                    AgentThreadEntry::AssistantMessage(message) => message
+                        .chunks
+                        .iter()
+                        .map(|chunk| match chunk {
+                            AssistantMessageChunk::Message { block, .. } => {
+                                format!("message: {}", block.to_markdown(cx))
+                            }
+                            AssistantMessageChunk::Thought { block, .. } => {
+                                format!("thought: {}", block.to_markdown(cx))
+                            }
+                        })
+                        .collect(),
+                    _ => vec!["other".to_string()],
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            entries,
+            [
+                vec!["user: First prompt".to_string()],
+                vec!["user: Second prompt".to_string()],
+                vec![
+                    "thought: Thinking".to_string(),
+                    "message: Answer done".to_string(),
+                    "message: Follow-up".to_string(),
+                ],
+            ],
+            "a new message id starts a new message, the same one continues it"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_opening_a_read_only_session_marks_its_thread(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/", serde_json::json!({"a": {}})).await;
+        let project = project::Project::test(fs, [std::path::Path::new("/a")], cx).await;
+        let (connection, _requests) = connect_config_defaults_test_agent(cx).await;
+        let connection = Rc::new(connection);
+        let read_only = SessionInteractivity::ReadOnly {
+            reason: Some("Open in Codex Desktop.".into()),
+        };
+        let thread = cx
+            .update(|cx| {
+                connection.clone().open_or_create_session(
+                    acp_v2::SessionId::new("held-elsewhere"),
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    None,
+                    true,
+                    {
+                        let read_only = read_only.clone();
+                        |_, _, _, _| {
+                            async move {
+                                Ok(SessionConfigResponse {
+                                    interactivity: read_only,
+                                    ..Default::default()
+                                })
+                            }
+                            .boxed_local()
+                        }
+                    },
+                    cx,
+                )
+            })
+            .await
+            .expect("open a read-only session");
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.interactivity(), &read_only);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_session_info_updates_change_interactivity(cx: &mut gpui::TestAppContext) {
+        let (agent_sender, agent_receiver) = futures::channel::oneshot::channel();
+        let (connection, project, _, _, _, _, _keep_agent_alive) =
+            connect_fake_agent_with_handle(None, Some(agent_sender), cx).await;
+        let agent = agent_receiver.await.expect("fake agent handle");
+        let session_id = acp_v2::SessionId::new("held-elsewhere");
+        let thread = cx
+            .update(|cx| {
+                connection.clone().load_session(
+                    session_id.clone(),
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("load session");
+        let interactivity = |cx: &mut gpui::TestAppContext| {
+            thread.read_with(cx, |thread, _| thread.interactivity().clone())
+        };
+        // A load response that doesn't say opens the session writable.
+        assert_eq!(interactivity(cx), SessionInteractivity::Full);
+
+        let notify = |update: acp::SessionInfoUpdate| {
+            agent
+                .send_notification(acp::SessionNotification::new(
+                    acp::SessionId::new(session_id.0.clone()),
+                    acp::SessionUpdate::SessionInfoUpdate(update),
+                ))
+                .expect("send session info update");
+        };
+        let meta = |value: serde_json::Value| -> acp::Meta {
+            serde_json::from_value(value).expect("meta")
+        };
+        notify(acp::SessionInfoUpdate::new().meta(meta(serde_json::json!({
+            "gorynych/interactivity": "read-only",
+            "gorynych/interactivityReason": "Open in Codex Desktop.",
+        }))));
+        cx.run_until_parked();
+        let read_only = SessionInteractivity::ReadOnly {
+            reason: Some("Open in Codex Desktop.".into()),
+        };
+        assert_eq!(interactivity(cx), read_only);
+
+        // An update that doesn't report it leaves it as it was.
+        notify(acp::SessionInfoUpdate::new().title("Renamed"));
+        cx.run_until_parked();
+        assert_eq!(interactivity(cx), read_only);
+
+        notify(acp::SessionInfoUpdate::new().meta(meta(serde_json::json!({
+            "gorynych/interactivity": "full",
+        }))));
+        cx.run_until_parked();
+        assert_eq!(interactivity(cx), SessionInteractivity::Full);
+    }
+
+    #[gpui::test]
+    async fn test_configuration_can_arrive_after_a_session_opens(cx: &mut gpui::TestAppContext) {
+        let (agent_sender, agent_receiver) = futures::channel::oneshot::channel();
+        let (connection, project, _, _, _, _, _keep_agent_alive) =
+            connect_fake_agent_with_handle(None, Some(agent_sender), cx).await;
+        let agent = agent_receiver.await.expect("fake agent handle");
+        let session_id = acp_v2::SessionId::new("configured-later");
+        let _thread = cx
+            .update(|cx| {
+                connection.clone().load_session(
+                    session_id.clone(),
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("load session");
+        assert!(
+            cx.update(|cx| connection.session_config_options(&session_id, cx))
+                .is_none()
+        );
+
+        agent
+            .send_notification(acp::SessionNotification::new(
+                acp::SessionId::new(session_id.0.clone()),
+                acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(vec![
+                    acp::SessionConfigOption::boolean("fast", "Fast", true),
+                ])),
+            ))
+            .expect("send config option update");
+        cx.run_until_parked();
+        let options = cx
+            .update(|cx| connection.session_config_options(&session_id, cx))
+            .expect("configuration that arrives later is kept")
+            .config_options();
+        assert_eq!(options.len(), 1);
+    }
+
     #[gpui::test(iterations = 10)]
     async fn test_load_treats_replayed_subagent_state_as_history(cx: &mut gpui::TestAppContext) {
         let running = || acp::StateUpdate::Running(acp::RunningStateUpdate::new());
@@ -9814,6 +11131,7 @@ exit 7
                                         "Web Search",
                                         false,
                                     )]),
+                                    ..Default::default()
                                 })
                             }
                             .boxed_local()
@@ -10760,6 +12078,14 @@ fn handle_session_notification(
             };
             *config_opts_cell.borrow_mut() = config_options;
             tx_cell.borrow_mut().send(()).ok();
+        } else if let Some(config_options) =
+            acp_thread::config_options::from_v1(config_options.clone()).log_err()
+            && let Some(session) = ctx.sessions.borrow_mut().get_mut(&session_id)
+        {
+            // A session may open without configuration and get it later, for example
+            // once its agent takes it over from another app.
+            session.config_options =
+                Some(ConfigOptions::new(Rc::new(RefCell::new(config_options))));
         }
     }
 
@@ -10773,6 +12099,12 @@ fn handle_session_notification(
     let Some(strong_thread) = thread.upgrade() else {
         return;
     };
+
+    if let acp::SessionUpdate::SessionInfoUpdate(info_update) = &notification.update
+        && let Some(interactivity) = interactivity_from_meta(info_update.meta.as_ref())
+    {
+        strong_thread.update(cx, |thread, cx| thread.set_interactivity(interactivity, cx));
+    }
 
     if matches!(
         notification.update,

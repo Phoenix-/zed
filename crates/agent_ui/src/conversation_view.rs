@@ -798,7 +798,8 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
         | AcpThreadEvent::ConnectionLost
         | AcpThreadEvent::LoadError(_)
         | AcpThreadEvent::Refusal
-        | AcpThreadEvent::WorkingDirectoriesUpdated => true,
+        | AcpThreadEvent::WorkingDirectoriesUpdated
+        | AcpThreadEvent::PromptUpdated => true,
         // --
         AcpThreadEvent::EntryUpdated(_)
         | AcpThreadEvent::ActivityConfirmedIdle
@@ -813,8 +814,7 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
         | AcpThreadEvent::ConfigOptionsUpdated(_)
         | AcpThreadEvent::SubagentSpawned(_)
         | AcpThreadEvent::SubagentAssociationUpdated
-        | AcpThreadEvent::NoticesUpdated
-        | AcpThreadEvent::PromptUpdated => false,
+        | AcpThreadEvent::NoticesUpdated => false,
     }
 }
 
@@ -833,7 +833,9 @@ pub struct ConversationView {
     project: Entity<Project>,
     thread_store: Option<Entity<ThreadStore>>,
     pub(crate) thread_id: ThreadId,
+    pub(crate) is_ephemeral_draft: bool,
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
+    pub(crate) opened_from_session: bool,
     server_state: ServerState,
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
@@ -896,6 +898,33 @@ impl ConversationView {
 
     pub(crate) fn has_saved_input(&self) -> bool {
         self.recovery.is_some() || !self.saved_submissions.is_empty()
+    }
+
+    pub(crate) fn draft_has_content(&self, cx: &App) -> bool {
+        if self.has_pending_selections() || self.has_saved_input() {
+            return true;
+        }
+        if let Some(view) = self.active_thread() {
+            let view = view.read(cx);
+            let editor = view.message_editor.read(cx);
+            if !editor.text(cx).trim().is_empty()
+                || !editor.draft_content_blocks_snapshot(cx).is_empty()
+            {
+                return true;
+            }
+        }
+        if let Some(thread) = self.root_thread(cx) {
+            let thread = thread.read(cx);
+            if !thread.is_draft_thread()
+                || !thread.entries().is_empty()
+                || thread
+                    .draft_prompt()
+                    .is_some_and(|blocks| !blocks.is_empty())
+            {
+                return true;
+            }
+        }
+        crate::draft_prompt_store::has_saved_prompt(self.thread_id, cx)
     }
 
     pub fn pending_tool_call<'a>(
@@ -1172,7 +1201,9 @@ impl ConversationView {
             project: project.clone(),
             thread_store,
             thread_id,
+            is_ephemeral_draft: resume_session_id.is_none(),
             root_session_id: resume_session_id.clone(),
+            opened_from_session: resume_session_id.is_some(),
             server_state: Self::initial_state(
                 agent.clone(),
                 connection_store,
@@ -1320,7 +1351,16 @@ impl ConversationView {
                     .as_ref()
                     .and_then(|id| {
                         let store = ThreadMetadataStore::try_global(cx)?;
-                        let entry = store.read(cx).entry_by_session(id)?;
+                        let remote = self.project.read(cx).remote_connection_options(cx);
+                        let source = crate::session_auto_import::SessionSource::new(
+                            self.connection_key.id(),
+                            remote,
+                        );
+                        let entry = store.read(cx).entries().find(|entry| {
+                            entry.session_id.as_ref() == Some(id)
+                                && crate::session_auto_import::SessionSource::of_thread(entry)
+                                    == source
+                        })?;
                         Some((Some(entry.folder_paths().clone()), entry.title()))
                     })
                     .unwrap_or((None, None));
@@ -1453,6 +1493,13 @@ impl ConversationView {
             }
 
             let mut resumed_without_history = false;
+            let pending_attributes = this
+                .read_with(cx, |this, cx| {
+                    crate::session_groups::SessionGroups::try_global(cx)
+                        .and_then(|store| store.read(cx).pending_draft(this.thread_id))
+                })
+                .ok()
+                .flatten();
             let Some(recovering) = this
                 .read_with(cx, |this, _| this.recovery.is_some())
                 .log_err()
@@ -1491,9 +1538,27 @@ impl ConversationView {
                 .log_err()
             } else {
                 cx.update(|_, cx| {
-                    connection
-                        .clone()
-                        .new_session(project.clone(), session_work_dirs, cx)
+                    if let Some((service_id, attributes)) = pending_attributes.clone() {
+                        let matches_service = connection.session_list(cx).is_some_and(|list| {
+                            list.supports_session_attributes()
+                                && list.service_id() == Some(service_id.as_str())
+                        });
+                        if !matches_service {
+                            return Task::ready(Err(anyhow!(
+                                "The selected agent is not connected to the session group service."
+                            )));
+                        }
+                        connection.clone().new_session_with_attributes(
+                            project.clone(),
+                            session_work_dirs,
+                            attributes,
+                            cx,
+                        )
+                    } else {
+                        connection
+                            .clone()
+                            .new_session(project.clone(), session_work_dirs, cx)
+                    }
                 })
                 .log_err()
             };
@@ -1526,6 +1591,22 @@ impl ConversationView {
             this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(thread) => {
+                        if this.opened_from_session {
+                            thread.update(cx, |thread, _| thread.mark_session_bound());
+                        }
+                        if let Some((_, attributes)) = pending_attributes.clone()
+                            && let Some(store) =
+                                crate::session_groups::SessionGroups::try_global(cx)
+                        {
+                            let source = crate::session_auto_import::SessionSource::new(
+                                connection.agent_id(),
+                                this.project.read(cx).remote_connection_options(cx),
+                            );
+                            let session_id = thread.read(cx).session_id().clone();
+                            store.update(cx, |store, cx| {
+                                store.set_initial_attributes(&source, session_id, attributes, cx);
+                            });
+                        }
                         if let Some(recovery) = &this.recovery {
                             thread.update(cx, |thread, cx| {
                                 thread.set_draft_prompt(Some(recovery.draft.clone()), cx);
@@ -2184,6 +2265,14 @@ impl ConversationView {
             }
             AcpThreadEvent::SubagentSpawned(subagent_session_id) => {
                 if let Some(subagent) = thread.read(cx).subagent(subagent_session_id).cloned() {
+                    if subagent.read(cx).subagent_association().is_some()
+                        && let Some(parent_view) = self.thread_view(&session_id)
+                    {
+                        parent_view.update(cx, |parent, cx| {
+                            parent.sync_editor_mode(cx);
+                            cx.notify();
+                        });
+                    }
                     self.add_subagent_thread_view(subagent, window, cx);
                 }
             }
@@ -2464,6 +2553,7 @@ impl ConversationView {
             }
             AcpThreadEvent::ConfigOptionsUpdated(_) => {
                 // The watch task in ConfigOptionsView handles rebuilding selectors
+                self.show_config_options_received_late(&session_id, window, cx);
                 cx.notify();
             }
             AcpThreadEvent::WorkingDirectoriesUpdated => {
@@ -2484,6 +2574,43 @@ impl ConversationView {
         cx.notify();
     }
 
+    /// A session may open without configuration and get it later, for example once
+    /// its agent takes it over from another app. Its thread view shows it then, in
+    /// place of the legacy selectors, as a view built at the start would.
+    fn show_config_options_received_late(
+        &mut self,
+        session_id: &acp_v2::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread_view) = self.thread_view(session_id) else {
+            return;
+        };
+        if thread_view.read(cx).config_options_view.is_some() {
+            return;
+        }
+        let thread = thread_view.read(cx).thread.clone();
+        let Some(config_options) = thread
+            .read(cx)
+            .connection()
+            .session_config_options(session_id, cx)
+        else {
+            return;
+        };
+        let agent_server = self.agent.clone();
+        let fs = self.project.read(cx).fs().clone();
+        let read_only = thread.read(cx).interactivity().is_read_only();
+        let config_options_view =
+            cx.new(|cx| ConfigOptionsView::new(config_options, agent_server, fs, window, cx));
+        config_options_view.update(cx, |view, cx| view.set_read_only(read_only, cx));
+        thread_view.update(cx, |thread_view, cx| {
+            thread_view.config_options_view = Some(config_options_view);
+            thread_view.mode_selector = None;
+            thread_view.model_selector = None;
+            cx.notify();
+        });
+    }
+
     fn schedule_draft_prompt_persist(&mut self, cx: &mut Context<Self>) {
         let thread_id = self.thread_id;
         self.draft_prompt_persist_task = Some(cx.spawn(async move |this, cx| {
@@ -2500,14 +2627,34 @@ impl ConversationView {
                     .draft_prompt()
                     .map(|p| p.to_vec())
                     .unwrap_or_default();
-                Some(if snapshot.is_empty() {
-                    crate::draft_prompt_store::delete(thread_id, cx)
-                } else {
-                    crate::draft_prompt_store::write(thread_id, &snapshot, cx)
-                })
+                let empty = snapshot.is_empty();
+                Some((
+                    empty,
+                    if empty {
+                        crate::draft_prompt_store::delete(thread_id, cx)
+                    } else {
+                        crate::draft_prompt_store::write(thread_id, &snapshot, cx)
+                    },
+                ))
             });
-            if let Ok(Some(persist)) = persist {
-                persist.await.log_err();
+            if let Ok(Some((empty, persist))) = persist {
+                if persist.await.log_err().is_some() && empty {
+                    this.update(cx, |this, cx| {
+                        if this
+                            .root_thread(cx)
+                            .is_some_and(|thread| thread.read(cx).is_draft_thread())
+                            && !this.draft_has_content(cx)
+                        {
+                            this.is_ephemeral_draft = true;
+                        }
+                        cx.emit(RootThreadUpdated);
+                        if let Some(view) = this.active_thread() {
+                            let editor = view.read(cx).message_editor.clone();
+                            editor.update(cx, |_, cx| cx.notify());
+                        }
+                    })
+                    .ok();
+                }
             }
         }));
     }
@@ -5988,6 +6135,287 @@ pub(crate) mod tests {
         );
     }
 
+    #[gpui::test(iterations = 10)]
+    async fn test_external_steering_does_not_cancel_or_start_another_turn(cx: &mut TestAppContext) {
+        check_external_steering(cx, acp_thread::SteeringOutcome::Injected).await;
+    }
+
+    #[gpui::test]
+    async fn test_external_steering_leaves_a_v2_echo_to_the_agent(cx: &mut TestAppContext) {
+        check_external_steering(cx, acp_thread::SteeringOutcome::InjectedWithEcho).await;
+    }
+
+    async fn check_external_steering(
+        cx: &mut TestAppContext,
+        outcome: acp_thread::SteeringOutcome,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_steering();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let view = active_thread(&conversation_view, cx);
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("first", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        connection.take_cancel_calls();
+        let response = connection.defer_next_steering_response();
+        view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["steer".into()], vec![], window, cx);
+            let id = view.message_queue.first_id().expect("queued message");
+            view.toggle_queue_entry_steer(id, window, cx);
+            assert!(view.message_queue.try_fast_track(true).is_none());
+            assert!(view.message_queue.remove(id).is_none());
+            assert!(view.message_queue.send_now(id, true).is_none());
+            view.message_queue.clear();
+            assert_eq!(view.message_queue.len(), 1);
+        });
+        cx.run_until_parked();
+        assert_eq!(connection.steering_calls().len(), 1);
+        assert!(connection.take_cancel_calls().is_empty());
+        response.send(Ok(outcome)).expect("steering waiter");
+        cx.run_until_parked();
+        let session_id = view.read_with(cx, |view, cx| {
+            assert!(view.message_queue.is_empty());
+            let thread = view.thread.read(cx);
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+            assert_eq!(
+                thread
+                    .entries()
+                    .iter()
+                    .filter(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+                    .count(),
+                if outcome == acp_thread::SteeringOutcome::Injected {
+                    2
+                } else {
+                    1
+                }
+            );
+            thread.session_id().clone()
+        });
+        assert!(connection.take_cancel_calls().is_empty());
+        cx.update(|_, _| connection.end_turn(session_id, acp_v1::StopReason::EndTurn));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_external_steering_turn_end_waits_for_the_reserved_message(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_steering();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let view = active_thread(&conversation_view, cx);
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("first", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        let response = connection.defer_next_steering_response();
+        view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["ordinary".into()], vec![], window, cx);
+            view.add_to_queue(vec!["fallback".into()], vec![], window, cx);
+            let id = view.message_queue.last_id().expect("queued message");
+            view.toggle_queue_entry_steer(id, window, cx);
+        });
+        cx.run_until_parked();
+        let session_id = view.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+        cx.update(|_, _| connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn));
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(!view.send_queued_message_after_generation_stopped(false, window, cx));
+            assert_eq!(view.message_queue.len(), 2);
+        });
+        response
+            .send(Ok(acp_thread::SteeringOutcome::PromptRequired))
+            .expect("steering waiter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.message_queue.len(), 1);
+            assert_eq!(
+                view.message_queue
+                    .first()
+                    .expect("ordinary queued input")
+                    .content,
+                vec![acp_v2::ContentBlock::from("ordinary")]
+            );
+            let thread = view.thread.read(cx);
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+            assert_eq!(
+                thread
+                    .entries()
+                    .iter()
+                    .filter(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+                    .count(),
+                2
+            );
+        });
+        assert_eq!(connection.steering_calls().len(), 1);
+        cx.update(|_, _| connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.message_queue.is_empty()));
+        cx.update(|_, _| connection.end_turn(session_id, acp_v1::StopReason::EndTurn));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_external_steering_late_acceptance_does_not_start_another_turn(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_steering();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let view = active_thread(&conversation_view, cx);
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("first", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        let response = connection.defer_next_steering_response();
+        view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["late accepted".into()], vec![], window, cx);
+            let id = view.message_queue.first_id().expect("queued message");
+            view.toggle_queue_entry_steer(id, window, cx);
+        });
+        cx.run_until_parked();
+        let session_id = view.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+        cx.update(|_, _| connection.end_turn(session_id, acp_v1::StopReason::EndTurn));
+        cx.run_until_parked();
+        connection.take_cancel_calls();
+        response
+            .send(Ok(acp_thread::SteeringOutcome::Injected))
+            .expect("steering waiter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.message_queue.is_empty());
+            let thread = view.thread.read(cx);
+            assert_eq!(thread.status(), ThreadStatus::Idle);
+            assert_eq!(
+                thread
+                    .entries()
+                    .iter()
+                    .filter(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+                    .count(),
+                2
+            );
+        });
+        assert!(connection.take_cancel_calls().is_empty());
+        assert_eq!(connection.steering_calls().len(), 1);
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_external_steering_refusal_restores_ordinary_delivery(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_steering();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let view = active_thread(&conversation_view, cx);
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("first", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        connection.take_cancel_calls();
+        let response = connection.defer_next_steering_response();
+        view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["refused".into()], vec![], window, cx);
+            let id = view.message_queue.first_id().expect("queued message");
+            view.toggle_queue_entry_steer(id, window, cx);
+        });
+        cx.run_until_parked();
+        response
+            .send(Err(acp_thread::SteeringError::Refused(anyhow::anyhow!(
+                "not supported"
+            ))))
+            .expect("steering waiter");
+        cx.run_until_parked();
+        let session_id = view.read_with(cx, |view, cx| {
+            let entry = view.message_queue.first().expect("refused input retained");
+            assert_eq!(entry.delivery, QueueEntryDelivery::Queued);
+            assert!(!entry.steer);
+            assert_eq!(view.thread.read(cx).status(), ThreadStatus::Generating);
+            view.thread.read(cx).session_id().clone()
+        });
+        assert!(connection.take_cancel_calls().is_empty());
+        cx.update(|_, _| connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(view.message_queue.is_empty());
+            assert_eq!(view.thread.read(cx).status(), ThreadStatus::Generating);
+        });
+        cx.update(|_, _| connection.end_turn(session_id, acp_v1::StopReason::EndTurn));
+        cx.run_until_parked();
+        assert_eq!(connection.steering_calls().len(), 1);
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_external_steering_unknown_delivery_is_preserved_outside_automatic_queue(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_steering();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let view = active_thread(&conversation_view, cx);
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("first", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        let response = connection.defer_next_steering_response();
+        view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["uncertain".into()], vec![], window, cx);
+            let id = view.message_queue.first_id().expect("queued message");
+            view.toggle_queue_entry_steer(id, window, cx);
+        });
+        cx.run_until_parked();
+        drop(response);
+        cx.run_until_parked();
+        let session_id = view.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
+        cx.update(|_, _| connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn));
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.message_queue.resume();
+            assert!(!view.send_queued_message_after_generation_stopped(false, window, cx));
+            assert!(view.message_queue.try_fast_track(false).is_none());
+            assert_eq!(
+                view.message_queue.first().expect("retained text").delivery,
+                QueueEntryDelivery::Unknown
+            );
+            let recovery = view.snapshot_recovery(cx).expect("recoverable input");
+            let saved: serde_json::Value = serde_json::from_str(
+                &thread_view::ThreadRecovery::to_json(Some(&session_id), Some(&recovery), &[])
+                    .expect("saved input"),
+            )
+            .expect("JSON");
+            assert_eq!(saved["queued"].as_array().expect("ordinary queue").len(), 0);
+            assert_eq!(
+                saved["uncertain_steering"]
+                    .as_array()
+                    .expect("uncertain input")
+                    .len(),
+                1
+            );
+            view.message_queue.clear();
+            view.restore_recovery(&recovery, window, cx);
+            view.message_queue.resume();
+            assert_eq!(
+                view.message_queue.first().expect("restored input").delivery,
+                QueueEntryDelivery::Unknown
+            );
+            assert!(!view.send_queued_message_after_generation_stopped(false, window, cx));
+        });
+        assert_eq!(connection.steering_calls().len(), 1);
+    }
+
     #[gpui::test]
     async fn test_auto_sending_queued_messages_preserves_focus(cx: &mut TestAppContext) {
         init_test(cx);
@@ -8551,6 +8979,12 @@ pub(crate) mod tests {
             let state = view.active_thread().unwrap();
             assert!(state.read(cx).resumed_without_history);
             assert_eq!(state.read(cx).list_state.item_count(), 0);
+            assert!(!state.read(cx).thread.read(cx).is_draft_thread());
+            let metadata = ThreadMetadataStore::global(cx);
+            assert_eq!(
+                metadata.read(cx).entry(view.thread_id).unwrap().session_id,
+                Some(acp_v2::SessionId::new("resume-session"))
+            );
         });
     }
 
@@ -9357,12 +9791,13 @@ pub(crate) mod tests {
 
         // Simulate a previous run that persisted metadata for this session.
         let resume_session_id = acp_v2::SessionId::new("persistent-session");
+        let stored_thread_id = ThreadId::new();
         let stored_title: SharedString = "Persistent chat".into();
         cx.update(|_window, cx| {
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 store.save(
                     ThreadMetadata {
-                        thread_id: ThreadId::new(),
+                        thread_id: stored_thread_id,
                         session_id: Some(resume_session_id.clone()),
                         agent_id: ProjectAgentId::new("Flaky"),
                         title: Some(stored_title.clone()),
@@ -9389,7 +9824,7 @@ pub(crate) mod tests {
                     connection_store,
                     Agent::Custom { id: "Flaky".into() },
                     Some(resume_session_id.clone()),
-                    None,
+                    Some(stored_thread_id),
                     None,
                     None,
                     None,
@@ -9445,6 +9880,14 @@ pub(crate) mod tests {
                 .active_thread()
                 .expect("should have an active thread view");
             let thread_session = active_thread.read(cx).thread.read(cx).session_id().clone();
+            assert!(!active_thread.read(cx).thread.read(cx).is_draft_thread());
+            assert_eq!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(stored_thread_id)
+                    .and_then(|metadata| metadata.session_id.as_ref()),
+                Some(&resume_session_id)
+            );
             assert_eq!(
                 thread_session, resume_session_id,
                 "the live AcpThread should hold the resumed session id"
@@ -11997,6 +12440,128 @@ pub(crate) mod tests {
         }
     }
 
+    /// An agent whose sessions open without configuration and get it later.
+    #[derive(Clone, Default)]
+    struct LateConfigConnection {
+        config_options: Arc<std::sync::Mutex<Option<Vec<acp_v2::SessionConfigOption>>>>,
+    }
+
+    impl AgentConnection for LateConfigConnection {
+        fn agent_id(&self) -> AgentId {
+            AgentId::new("late-config")
+        }
+
+        fn telemetry_id(&self) -> SharedString {
+            "late-config".into()
+        }
+
+        fn new_session(
+            self: Rc<Self>,
+            project: Entity<Project>,
+            _work_dirs: PathList,
+            cx: &mut gpui::App,
+        ) -> Task<gpui::Result<Entity<AcpThread>>> {
+            let thread = build_test_thread(
+                self,
+                project,
+                "LateConfigConnection",
+                acp_v2::SessionId::new("late-config-session"),
+                cx,
+            );
+            Task::ready(Ok(thread))
+        }
+
+        fn session_config_options(
+            &self,
+            _session_id: &acp_v2::SessionId,
+            _cx: &App,
+        ) -> Option<Rc<dyn acp_thread::AgentSessionConfigOptions>> {
+            let options = self.config_options.lock().ok()?.clone()?;
+            Some(Rc::new(FixedConfigOptions(options)))
+        }
+
+        fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
+            &[]
+        }
+
+        fn authenticate(
+            &self,
+            _method_id: acp_v2::AuthMethodId,
+            _cx: &mut App,
+        ) -> Task<gpui::Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn prompt(
+            &self,
+            _params: acp_v2::PromptRequest,
+            _cx: &mut App,
+        ) -> Task<gpui::Result<acp_v1::PromptResponse>> {
+            Task::ready(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+        }
+
+        fn cancel(&self, _session_id: &acp_v2::SessionId, _cx: &mut App) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+    }
+
+    struct FixedConfigOptions(Vec<acp_v2::SessionConfigOption>);
+
+    impl acp_thread::AgentSessionConfigOptions for FixedConfigOptions {
+        fn config_options(&self) -> Vec<acp_v2::SessionConfigOption> {
+            self.0.clone()
+        }
+
+        fn set_config_option(
+            &self,
+            _config_id: acp_v2::SessionConfigId,
+            _value: acp_v2::SessionConfigOptionValue,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<Vec<acp_v2::SessionConfigOption>>> {
+            Task::ready(Ok(self.0.clone()))
+        }
+    }
+
+    #[gpui::test]
+    async fn test_configuration_that_arrives_later_shows_up(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = LateConfigConnection::default();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        assert!(thread_view.read_with(cx, |view, _| view.config_options_view.is_none()));
+
+        // The session is still read-only when its configuration arrives.
+        thread.update(cx, |thread, cx| {
+            thread.set_interactivity(
+                acp_thread::interactivity::SessionInteractivity::ReadOnly { reason: None },
+                cx,
+            )
+        });
+        let options = vec![acp_v2::SessionConfigOption::boolean("fast", "Fast", true)];
+        *connection.config_options.lock().expect("config options") = Some(options.clone());
+        thread.update(cx, |_, cx| {
+            cx.emit(AcpThreadEvent::ConfigOptionsUpdated(options))
+        });
+        cx.run_until_parked();
+
+        let config_options_view = thread_view
+            .read_with(cx, |view, _| view.config_options_view.clone())
+            .expect("configuration that arrives later is shown");
+        assert!(config_options_view.read_with(cx, |view, _| view.is_read_only()));
+        thread.update(cx, |thread, cx| {
+            thread.set_interactivity(acp_thread::interactivity::SessionInteractivity::Full, cx)
+        });
+        cx.run_until_parked();
+        assert!(!config_options_view.read_with(cx, |view, _| view.is_read_only()));
+    }
+
     #[derive(Clone, Copy)]
     enum AuthErrorSource {
         Marker,
@@ -14095,6 +14660,140 @@ pub(crate) mod tests {
                 assert_eq!(copied.as_deref(), Some(expected));
             }
         }
+    }
+
+    #[gpui::test]
+    async fn test_acp_execute_text_output_disclosure(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    expand_terminal_card: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let tool_id = acp_v2::ToolCallId::new("execute-text-disclosure");
+        let command_output = "# Files\n\nPath    Count\n----    -----\n[cache]     5";
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("execute-text-disclosure", "echo hello\necho second")
+                            .kind(acp_v1::ToolKind::Execute)
+                            .status(acp_v1::ToolCallStatus::InProgress)
+                            .content(vec![command_output.into()]),
+                    ),
+                    cx,
+                )
+                .expect("execute call");
+        });
+        cx.run_until_parked();
+        let index = thread.read_with(cx, |thread, _| {
+            thread.tool_call(&tool_id).expect("tool call").0
+        });
+        assert_eq!(index, 0);
+        assert!(
+            cx.debug_bounds("command-preview-inner-tool-call-header-0")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("command-full-inner-tool-call-header-0")
+                .is_none()
+        );
+        assert!(cx.debug_bounds("tool-call-output-0-0").is_none());
+        let bounds = cx
+            .debug_bounds("command-card-disclosure-0")
+            .expect("visible disclosure");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("command-preview-inner-tool-call-header-0")
+                .is_none()
+        );
+        let command_block = cx
+            .debug_bounds("command-full-inner-tool-call-header-0")
+            .expect("expanded command block");
+        assert!(cx.debug_bounds("tool-call-output-0-0").is_some());
+        let output_block = cx.debug_bounds("command-output-0-0").expect("output block");
+        assert_eq!(output_block.left(), command_block.left());
+        assert_eq!(output_block.right(), command_block.right());
+        assert_eq!(output_block.top(), command_block.bottom());
+        let copy = cx.debug_bounds("ICON-Copy").expect("copy command button");
+        let disclosure = cx
+            .debug_bounds("command-card-disclosure-0")
+            .expect("command disclosure");
+        let status = cx
+            .debug_bounds("command-card-status-0")
+            .expect("command status");
+        assert_eq!(copy.center().y, disclosure.center().y);
+        assert_eq!(disclosure.center().y, status.center().y);
+        let output = thread.read_with(cx, |thread, _| {
+            let (_, call) = thread.tool_call(&tool_id).expect("tool call");
+            call.content()[0].markdown().expect("text output").clone()
+        });
+        let rendered = markdown::MarkdownElement::rendered_text(output, cx, |window, cx| {
+            MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx)
+        });
+        assert_eq!(rendered, command_output);
+        let bounds = cx
+            .debug_bounds("command-card-disclosure-0")
+            .expect("visible disclosure");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                        "execute-text-disclosure",
+                        acp_v1::ToolCallUpdateFields::new()
+                            .status(acp_v1::ToolCallStatus::Completed)
+                            .content(vec!["updated output".into()]),
+                    )),
+                    cx,
+                )
+                .expect("execute update");
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("tool-call-output-0-0").is_none(),
+            "late output must not reopen the card"
+        );
+        let entry_state = thread_view.read_with(cx, |view, _| view.entry_view_state.clone());
+        entry_state.update_in(cx, |state, window, cx| {
+            state.sync_entry_initial(index, &thread, window, cx);
+        });
+        assert!(!entry_state.read_with(cx, |state, _| state.is_tool_call_expanded(&tool_id)));
+        cx.update(|_, cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    expand_terminal_card: true,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("execute-expanded", "echo expanded")
+                            .kind(acp_v1::ToolKind::Execute)
+                            .status(acp_v1::ToolCallStatus::Completed)
+                            .content(vec!["expanded output".into()]),
+                    ),
+                    cx,
+                )
+                .expect("expanded execute call");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tool-call-output-1-0").is_some());
+        assert!(cx.debug_bounds("tool-call-output-0-0").is_none());
     }
 
     #[gpui::test]
@@ -16240,6 +16939,277 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_read_only_thread_keeps_the_draft_until_it_takes_prompts(cx: &mut TestAppContext) {
+        use acp_thread::interactivity::SessionInteractivity;
+
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let message_editor = message_editor(&conversation_view, cx);
+        let draft =
+            |cx: &mut VisualTestContext| message_editor.read_with(cx, |editor, cx| editor.text(cx));
+        let entry_count =
+            |cx: &mut VisualTestContext| thread.read_with(cx, |thread, _| thread.entries().len());
+        // Each turn ends once the agent has answered.
+        let respond_to_next_prompt = || {
+            connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+                acp_v1::ContentChunk::new("Done".into()),
+            )]);
+        };
+
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("First prompt", window, cx);
+        });
+        respond_to_next_prompt();
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert!(thread_view.read_with(cx, |view, cx| view.can_edit_user_message(0, cx)));
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Draft for later", window, cx);
+        });
+        let entries = entry_count(cx);
+        // The user was editing the first prompt again.
+        thread_view.update(cx, |view, _| view.editing_message = Some(0));
+
+        let reason = "This Codex thread is open in Codex Desktop. Close it there to write here.";
+        thread.update(cx, |thread, cx| {
+            thread.set_interactivity(
+                SessionInteractivity::ReadOnly {
+                    reason: Some(reason.into()),
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, cx| {
+            assert!(view.is_read_only(cx));
+            assert!(!view.can_edit_user_message(0, cx));
+            assert_eq!(view.editing_message, None);
+        });
+        // The composer gives way to the reason, and the draft can't be sent.
+        assert!(cx.debug_bounds("read-only-thread-notice").is_some());
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert_eq!(entry_count(cx), entries);
+        assert_eq!(draft(cx), "Draft for later");
+
+        thread.update(cx, |thread, cx| {
+            thread.set_interactivity(SessionInteractivity::Full, cx)
+        });
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, cx| {
+            assert!(!view.is_read_only(cx));
+            assert!(view.can_edit_user_message(0, cx));
+        });
+        assert!(cx.debug_bounds("read-only-thread-notice").is_none());
+        assert_eq!(draft(cx), "Draft for later");
+        respond_to_next_prompt();
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert!(entry_count(cx) > entries);
+        assert_eq!(draft(cx), "");
+    }
+
+    /// A conversation with a stub agent whose answers the test controls, ready to
+    /// make the thread read-only or writable.
+    async fn read_only_test_conversation(
+        cx: &mut TestAppContext,
+    ) -> (
+        StubAgentConnection,
+        Entity<ThreadView>,
+        Entity<AcpThread>,
+        Entity<MessageEditor>,
+        &mut VisualTestContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let message_editor = message_editor(&conversation_view, cx);
+        (connection, thread_view, thread, message_editor, cx)
+    }
+
+    fn set_read_only(thread: &Entity<AcpThread>, read_only: bool, cx: &mut VisualTestContext) {
+        use acp_thread::interactivity::SessionInteractivity;
+        thread.update(cx, |thread, cx| {
+            thread.set_interactivity(
+                if read_only {
+                    SessionInteractivity::ReadOnly { reason: None }
+                } else {
+                    SessionInteractivity::Full
+                },
+                cx,
+            )
+        });
+    }
+
+    fn respond_to_next_prompt(connection: &StubAgentConnection) {
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Done".into()),
+        )]);
+    }
+
+    #[gpui::test]
+    async fn test_interrupting_a_read_only_thread_keeps_its_turn_and_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let (connection, thread_view, thread, message_editor, cx) =
+            read_only_test_conversation(cx).await;
+        let finish_turn = connection.defer_next_prompt_response();
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Running turn", window, cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Generating
+        );
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Steer now", window, cx);
+        });
+        let entries = thread.read_with(cx, |thread, _| thread.entries().len());
+
+        set_read_only(&thread, true, cx);
+        cx.run_until_parked();
+        thread_view.update_in(cx, |view, window, cx| view.interrupt_and_send(window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Generating,
+            "the running turn must not be cancelled for a message that can't be sent"
+        );
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.entries().len()),
+            entries
+        );
+        assert_eq!(
+            message_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "Steer now"
+        );
+        finish_turn
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .ok();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_queued_messages_go_out_once_the_thread_takes_prompts(cx: &mut TestAppContext) {
+        let (connection, thread_view, thread, message_editor, cx) =
+            read_only_test_conversation(cx).await;
+        let finish_turn = connection.defer_next_prompt_response();
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Running turn", window, cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Queued follow-up", window, cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.message_queue.len()),
+            1
+        );
+
+        // The turn ends while the thread is read-only: the message waits.
+        set_read_only(&thread, true, cx);
+        finish_turn
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .ok();
+        cx.run_until_parked();
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.status()),
+            ThreadStatus::Idle
+        );
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.message_queue.len()),
+            1
+        );
+        let entries = thread.read_with(cx, |thread, _| thread.entries().len());
+
+        respond_to_next_prompt(&connection);
+        set_read_only(&thread, false, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.message_queue.len()),
+            0
+        );
+        assert!(thread.read_with(cx, |thread, _| thread.entries().len()) > entries);
+    }
+
+    #[gpui::test]
+    async fn test_messages_caught_by_a_read_only_switch_go_back(cx: &mut TestAppContext) {
+        let (connection, thread_view, thread, message_editor, cx) =
+            read_only_test_conversation(cx).await;
+        let entries = thread.read_with(cx, |thread, _| thread.entries().len());
+
+        // A message from the composer, prepared while the thread turns read-only,
+        // goes back to the composer.
+        let (contents_ready, contents) = futures::channel::oneshot::channel::<()>();
+        thread_view.update_in(cx, |view, window, cx| {
+            let contents = cx.spawn(async move |_, _| {
+                contents.await?;
+                anyhow::Ok(Some((vec!["Prepared message".into()], Vec::new())))
+            });
+            view.send_content(contents, false, window, cx);
+        });
+        set_read_only(&thread, true, cx);
+        contents_ready.send(()).ok();
+        cx.run_until_parked();
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.entries().len()),
+            entries
+        );
+        assert_eq!(
+            message_editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "Prepared message"
+        );
+
+        // A queued message taken out just before the switch goes back to the queue.
+        set_read_only(&thread, false, cx);
+        message_editor.update_in(cx, |editor, window, cx| editor.set_text("", window, cx));
+        thread_view.update_in(cx, |view, window, cx| {
+            view.add_to_queue(vec!["Queued message".into()], Vec::new(), window, cx);
+            let id = view.message_queue.first_id().expect("queued message");
+            view.send_queued_message_now(id, window, cx);
+            view.thread.clone().update(cx, |thread, cx| {
+                thread.set_interactivity(
+                    acp_thread::interactivity::SessionInteractivity::ReadOnly { reason: None },
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.message_queue.len()),
+            1
+        );
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.entries().len()),
+            entries
+        );
+
+        // It goes out once the thread takes prompts again.
+        respond_to_next_prompt(&connection);
+        set_read_only(&thread, false, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.message_queue.len()),
+            0
+        );
+        assert!(thread.read_with(cx, |thread, _| thread.entries().len()) > entries);
+    }
+
+    #[gpui::test]
     async fn test_message_doesnt_send_if_empty(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -17352,6 +18322,99 @@ pub(crate) mod tests {
 
             assert_eq!(text, expected_txt);
         })
+    }
+
+    #[gpui::test]
+    async fn test_terminal_restore_uses_command_card_default(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let tool_id = acp_v2::ToolCallId::new("restored-terminal-default");
+        thread
+            .update(cx, |thread, cx| {
+                thread.upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("restored-terminal-default")
+                        .title("echo restored")
+                        .kind(acp_v2::ToolKind::Execute)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .content(vec![acp_v2::ToolCallContent::Terminal(
+                            acp_v2::Terminal::new("restored-terminal"),
+                        )]),
+                    cx,
+                )
+            })
+            .expect("terminal tool");
+        thread
+            .update(cx, |thread, cx| {
+                thread.upsert_display_terminal(
+                    "restored-terminal".into(),
+                    acp_thread::DisplayTerminalPatch {
+                        output: agent_client_protocol::schema::MaybeUndefined::Value(
+                            acp_thread::DisplayTerminalOutput {
+                                data: b"restored output".to_vec(),
+                                meta: None,
+                            },
+                        ),
+                        exit_status: agent_client_protocol::schema::MaybeUndefined::Value(
+                            acp_v2::TerminalExitStatus::new().exit_code(0),
+                        ),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+            .expect("terminal snapshot");
+        let terminal = thread.read_with(cx, |thread, _| {
+            thread
+                .terminal(acp_v2::TerminalId::new("restored-terminal"))
+                .expect("terminal")
+        });
+        let (workspace, project, capabilities, agent_id) = thread_view.read_with(cx, |view, _| {
+            (
+                view.workspace.clone(),
+                view.project.clone(),
+                view.session_capabilities.clone(),
+                view.agent_id.clone(),
+            )
+        });
+        for expand in [false, true] {
+            cx.update(|_, cx| {
+                AgentSettings::override_global(
+                    AgentSettings {
+                        expand_terminal_card: expand,
+                        ..AgentSettings::get_global(cx).clone()
+                    },
+                    cx,
+                )
+            });
+            let state = cx.update(|_, cx| {
+                cx.new(|_| {
+                    EntryViewState::new(
+                        workspace.clone(),
+                        project.clone(),
+                        None,
+                        capabilities.clone(),
+                        agent_id.clone(),
+                    )
+                })
+            });
+            state.update_in(cx, |state, window, cx| {
+                state.sync_entry_initial(0, &thread, window, cx)
+            });
+            state.read_with(cx, |state, _| {
+                assert_eq!(state.is_tool_call_expanded(&tool_id), expand);
+                assert_eq!(
+                    state
+                        .entry(0)
+                        .and_then(|entry| entry.terminal(&terminal))
+                        .is_some(),
+                    expand
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -19009,6 +20072,86 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_new_entries_leave_the_time_of_threads_their_agent_times(cx: &mut TestAppContext) {
+        use crate::thread_metadata_store::ThreadMetadata;
+        use chrono::{DateTime, Utc};
+
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+        cx.run_until_parked();
+
+        let active = active_thread(&conversation_view, cx);
+        let thread = cx.read(|cx| active.read(cx).thread.clone());
+        thread.update(cx, |thread, _| thread.mark_session_bound());
+        conversation_view.update(cx, |_, cx| cx.emit(RootThreadUpdated));
+        cx.run_until_parked();
+        let thread_id = conversation_view.read_with(cx, |view, _cx| view.thread_id);
+        let updated_at = |cx: &VisualTestContext| {
+            cx.read(|cx| {
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(thread_id)
+                    .expect("the thread's metadata is saved")
+                    .updated_at
+            })
+        };
+        let push = |update: acp_v1::SessionUpdate, cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .handle_session_update(update, cx)
+                    .expect("the update applies");
+            });
+            cx.run_until_parked();
+        };
+
+        // The session's listing reports when the agent last ran it.
+        let listed = DateTime::parse_from_rfc3339("2026-11-07T10:05:00Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                let metadata = store
+                    .entry(thread_id)
+                    .cloned()
+                    .expect("the thread's metadata is saved");
+                store.set_time_from_agent(thread_id, true);
+                store.save(
+                    ThreadMetadata {
+                        updated_at: listed,
+                        ..metadata
+                    },
+                    cx,
+                );
+            })
+        });
+
+        // An entry the agent replays, or one that catches the thread up with a
+        // turn another app ran, is no activity of the session now.
+        push(
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                "Done in another app.".into(),
+            )),
+            cx,
+        );
+        assert_eq!(updated_at(cx), listed);
+
+        // Zed times the threads whose agent doesn't.
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx)
+                .update(cx, |store, _| store.set_time_from_agent(thread_id, false))
+        });
+        push(
+            acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new("And here?".into())),
+            cx,
+        );
+        assert!(updated_at(cx) > listed);
+    }
+
+    #[gpui::test]
     async fn test_manually_editing_title_updates_acp_thread_title(cx: &mut TestAppContext) {
         use agent_client_protocol::schema::MaybeUndefined;
 
@@ -19022,6 +20165,9 @@ pub(crate) mod tests {
         let active = active_thread(&conversation_view, cx);
         let title_editor = cx.read(|cx| active.read(cx).title_editor.clone());
         let thread = cx.read(|cx| active.read(cx).thread.clone());
+        thread.update(cx, |thread, _| thread.mark_session_bound());
+        conversation_view.update(cx, |_, cx| cx.emit(RootThreadUpdated));
+        cx.run_until_parked();
         let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
 
         let thread_id = conversation_view.read_with(cx, |view, _cx| view.thread_id);
@@ -20694,6 +21840,104 @@ pub(crate) mod tests {
                     .is_none()
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_command_disclosures_preserve_choice_during_approval(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    expand_terminal_card: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            )
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        for (id, terminal) in [("approval-text", false), ("approval-terminal", true)] {
+            let mut call = acp_v2::ToolCallUpdate::new(id)
+                .title("echo first\necho second")
+                .kind(acp_v2::ToolKind::Execute)
+                .status(acp_v2::ToolCallStatus::InProgress);
+            if terminal {
+                call = call.content(vec![acp_v2::ToolCallContent::Terminal(
+                    acp_v2::Terminal::new("approval-terminal-view"),
+                )]);
+            } else {
+                call = call.content(vec!["text output".into()]);
+            }
+            thread
+                .update(cx, |thread, cx| thread.upsert_wire_tool_call(call, cx))
+                .expect("tool call");
+            cx.run_until_parked();
+            let tool_id = acp_v2::ToolCallId::new(id);
+            let state = thread_view.read_with(cx, |view, _| view.entry_view_state.clone());
+            state.update(cx, |state, cx| {
+                state.collapse_tool_call(&tool_id);
+                cx.notify();
+            });
+            let (disclosure, preview, full): (&'static str, &'static str, &'static str) =
+                if terminal {
+                    let terminal = thread.read_with(cx, |thread, _| {
+                        thread
+                            .terminal(acp_v2::TerminalId::new("approval-terminal-view"))
+                            .expect("terminal")
+                    });
+                    let entity_id = terminal.entity_id();
+                    (
+                        Box::leak(
+                            format!("terminal-command-disclosure-{entity_id}").into_boxed_str(),
+                        ),
+                        Box::leak(
+                            format!("command-preview-terminal-tool-header-group-{entity_id}")
+                                .into_boxed_str(),
+                        ),
+                        Box::leak(
+                            format!("command-full-terminal-tool-header-group-{entity_id}")
+                                .into_boxed_str(),
+                        ),
+                    )
+                } else {
+                    (
+                        "command-card-disclosure-0",
+                        "command-preview-inner-tool-call-header-0",
+                        "command-full-inner-tool-call-header-0",
+                    )
+                };
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(disclosure).is_some());
+            assert!(cx.debug_bounds(preview).is_some());
+            assert!(cx.debug_bounds(full).is_none());
+            let request = generic_permission_prompt(
+                &thread,
+                Some(serde_json::json!({
+                    "type": "tool_call", "toolCall": {"toolCallId": id}
+                })),
+                cx,
+            );
+            let (request_id, response) = request_test_generic_permission(&thread, request, cx);
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(disclosure).is_none());
+            assert!(cx.debug_bounds(preview).is_none());
+            assert!(cx.debug_bounds(full).is_some());
+            click_generic_permission(request_id, Some("once"), cx);
+            assert_eq!(
+                response.await,
+                acp_v2::RequestPermissionOutcome::Selected(acp_v2::SelectedPermissionOutcome::new(
+                    "once"
+                ))
+            );
+            cx.run_until_parked();
+            assert!(!state.read_with(cx, |state, _| state.is_tool_call_expanded(&tool_id)));
+            assert!(cx.debug_bounds(disclosure).is_some());
+            assert!(cx.debug_bounds(preview).is_some());
+            assert!(cx.debug_bounds(full).is_none());
+        }
     }
 
     #[gpui::test]
@@ -22462,7 +23706,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_first_message_to_an_acp_subagent_shows_its_card(cx: &mut TestAppContext) {
+    async fn test_acp_subagent_card_can_open_before_its_first_message(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new()
             .with_description_format(acp_thread::AgentDescriptionFormat::Markdown);
@@ -22499,6 +23743,45 @@ pub(crate) mod tests {
         });
         // Each ACP notification is applied in its own update, as here.
         root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("subagent-card-0").is_some());
+        let open_subagent = cx
+            .debug_bounds("subagent-fullscreen-0")
+            .expect("an announced subagent can open even before it has a transcript");
+        cx.simulate_click(open_subagent.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            active_thread(&conversation_view, cx).read_with(cx, |view, cx| view
+                .thread
+                .read(cx)
+                .session_id()
+                .clone()),
+            acp_v2::SessionId::new("child"),
+        );
+
+        conversation_view.update_in(cx, |view, window, cx| {
+            view.navigate_to_thread(root_session_id.clone(), window, cx);
+        });
+        child
+            .update(cx, |child, cx| {
+                child.upsert_assistant_message(
+                    acp_v2::AgentMessage::new("child-reply").content(vec!["Found it".into()]),
+                    cx,
+                )
+            })
+            .expect("child transcript");
+        cx.run_until_parked();
+        let title = cx
+            .debug_bounds("subagent-title-0")
+            .expect("the announced subagent has a card");
+        cx.simulate_click(title.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("subagent-fullscreen-0").is_some(),
+            "the card expands to preview the subagent's transcript"
+        );
+
         for (message_id, text) in [
             ("launch", "Check the failure"),
             ("follow-up", "Also check Windows"),
@@ -22521,6 +23804,10 @@ pub(crate) mod tests {
             "the first message to the subagent is its card"
         );
         assert!(
+            cx.debug_bounds("subagent-fullscreen-0").is_some(),
+            "the first message preserves the card's expanded state"
+        );
+        assert!(
             cx.debug_bounds("subagent-card-1").is_none()
                 && cx.debug_bounds("session-message-participant-1").is_some(),
             "a later message to the same subagent stays a row"
@@ -22529,6 +23816,13 @@ pub(crate) mod tests {
             cx.debug_bounds("stop-subagent-0").is_none(),
             "a subagent that does not advertise cancel cannot be stopped"
         );
+
+        let title = cx
+            .debug_bounds("subagent-title-0")
+            .expect("the expanded card can collapse");
+        cx.simulate_click(title.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("subagent-fullscreen-0").is_none());
 
         child.update(cx, |child, cx| {
             child
@@ -22545,6 +23839,11 @@ pub(crate) mod tests {
         );
 
         let thread_view = active_thread(&conversation_view, cx);
+        assert_eq!(
+            thread_view.read_with(cx, |view, _| view.list_state.item_count()),
+            2,
+            "the outgoing message takes over the existing card"
+        );
         thread_view.update_in(cx, |view, window, cx| {
             view.toggle_search(&crate::ToggleSearch, window, cx);
         });
@@ -22627,7 +23926,7 @@ pub(crate) mod tests {
             .expect("incoming message");
         thread_view.update(cx, |view, cx| {
             view.entry_view_state.update(cx, |state, _| {
-                state.toggle_session_message_card_expansion(&acp_v2::MessageId::new("launch"))
+                state.toggle_acp_subagent_card_expansion(&acp_v2::SessionId::new("child"))
             });
             cx.notify();
         });

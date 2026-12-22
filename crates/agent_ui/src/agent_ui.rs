@@ -21,7 +21,11 @@ mod mode_selector;
 mod model_search;
 mod model_selector;
 mod model_selector_popover;
+pub mod open_elsewhere_store;
 mod profile_selector;
+pub mod session_activity_store;
+pub mod session_auto_import;
+pub mod session_groups;
 mod system_notifications;
 mod terminal_codegen;
 mod terminal_inline_assistant;
@@ -30,6 +34,7 @@ pub mod terminal_thread_metadata_store;
 pub mod test_support;
 mod thread_import;
 pub mod thread_metadata_store;
+pub mod thread_parent_store;
 pub mod thread_worktree_archive;
 
 pub mod threads_archive_view;
@@ -73,7 +78,8 @@ use workspace::Workspace;
 use crate::agent_configuration::ManageProfilesModal;
 pub use crate::agent_connection_store::{ActiveAcpConnection, AgentConnectionStore};
 pub use crate::agent_panel::{
-    AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, TerminalId, ThreadTitleRegenerationResult,
+    AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, CreateThreadOptions, TerminalId,
+    ThreadTitleRegenerationResult,
 };
 use crate::agent_registry_ui::AgentRegistryPage;
 pub use crate::inline_assistant::InlineAssistant;
@@ -688,6 +694,11 @@ pub fn init(
     agent_panel::init(cx);
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
+    thread_parent_store::init(cx);
+    open_elsewhere_store::init(cx);
+    session_auto_import::init(cx);
+    session_activity_store::init(cx);
+    session_groups::init(cx);
     terminal_thread_metadata_store::init(cx);
 
     inline_assistant::init(fs.clone(), prompt_builder.clone(), cx);

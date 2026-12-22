@@ -3,6 +3,7 @@ use acp_thread::{
     ToolCallStatus,
 };
 use agent_client_protocol::v2::schema as acp_v2;
+use collections::HashSet;
 use gpui::{App, Entity, SharedString};
 use std::{fmt, ops::Range};
 
@@ -11,13 +12,15 @@ use super::thread_view::subagent_label;
 /// Native subagent tool calls report a user cancellation as output with this text.
 const USER_CANCELED_OUTPUT: &str = "User canceled";
 
-/// The transcript entry a subagent card stands for. It keys the card's expansion state
-/// and element IDs, since the same subagent can have more than one card.
+/// Keys a card's expansion state and element IDs. An ACP card keeps its identity
+/// when it moves from the end of the transcript to an outgoing message.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SubagentCardId {
     /// A native `spawn_agent` tool call.
     ToolCall(acp_v2::ToolCallId),
-    /// An ACP parent's outgoing session message to the subagent.
+    /// A child session announced by the ACP agent.
+    AcpSession(acp_v2::SessionId),
+    /// A follow-up message with its own slice of the child's transcript.
     SessionMessage(acp_v2::MessageId),
 }
 
@@ -25,6 +28,7 @@ impl fmt::Display for SubagentCardId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ToolCall(id) => write!(f, "tool-call-{id}"),
+            Self::AcpSession(id) => write!(f, "acp-session-{id}"),
             Self::SessionMessage(id) => write!(f, "session-message-{id}"),
         }
     }
@@ -52,17 +56,20 @@ pub(crate) fn acp_subagent_card(
     cx: &App,
 ) -> Option<AcpSubagentCard> {
     let own_session_id = thread.session_id();
-    let SessionMessageSide::Outgoing {
-        recipient: Some(recipient),
-    } = message.side(own_session_id)
-    else {
-        return None;
-    };
+    let recipient = card_recipient(message, own_session_id)?;
     let subagent = thread.subagent(recipient)?.clone();
     let MessageIdentity::Keyed(message_id) = &message.identity else {
         return None;
     };
-    let id = SubagentCardId::SessionMessage(message_id.clone());
+    let sent_earlier = thread.entries().get(..entry_ix)?.iter().any(|entry| {
+        matches!(entry, AgentThreadEntry::SessionMessage(earlier)
+            if card_recipient(earlier, own_session_id) == Some(recipient))
+    });
+    let id = if sent_earlier {
+        SubagentCardId::SessionMessage(message_id.clone())
+    } else {
+        SubagentCardId::AcpSession(recipient.clone())
+    };
 
     let subagent_thread = subagent.read(cx);
     if let Some(start) = subagent_thread.linked_session_message(message, own_session_id) {
@@ -90,19 +97,50 @@ pub(crate) fn acp_subagent_card(
         });
     }
 
-    let sent_earlier = thread.entries().get(..entry_ix)?.iter().any(|entry| {
-        matches!(
-            entry,
-            AgentThreadEntry::SessionMessage(earlier)
-                if earlier.side(own_session_id)
-                    == SessionMessageSide::Outgoing { recipient: Some(recipient) }
-        )
-    });
     (!sent_earlier).then_some(AcpSubagentCard {
         id,
         subagent,
         entries: None,
     })
+}
+
+pub(crate) fn acp_subagents_without_message(thread: &AcpThread, cx: &App) -> Vec<AcpSubagentCard> {
+    let recipients = thread
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            AgentThreadEntry::SessionMessage(message) => {
+                card_recipient(message, thread.session_id())
+            }
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    thread
+        .subagents()
+        .filter_map(|subagent| {
+            let child = subagent.read(cx);
+            (child.subagent_association().is_some() && !recipients.contains(child.session_id()))
+                .then(|| AcpSubagentCard {
+                    id: SubagentCardId::AcpSession(child.session_id().clone()),
+                    subagent: subagent.clone(),
+                    entries: None,
+                })
+        })
+        .collect()
+}
+
+fn card_recipient<'a>(
+    message: &'a SessionMessage,
+    own_session_id: &acp_v2::SessionId,
+) -> Option<&'a acp_v2::SessionId> {
+    match message.side(own_session_id) {
+        SessionMessageSide::Outgoing { recipient }
+            if matches!(message.identity, MessageIdentity::Keyed(_)) =>
+        {
+            recipient
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

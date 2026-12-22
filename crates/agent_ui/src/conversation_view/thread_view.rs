@@ -58,6 +58,7 @@ use super::elicitation::{
 };
 use super::subagent_card::{
     AcpSubagentCard, SubagentCardId, SubagentCardState, SubagentStatus, acp_subagent_card,
+    acp_subagents_without_message,
 };
 use super::*;
 
@@ -89,6 +90,7 @@ pub(super) struct ThreadRecovery {
 struct QueuedMessageRecovery {
     content: Vec<acp_v2::ContentBlock>,
     tracked_buffers: Vec<Entity<Buffer>>,
+    delivery_unknown: bool,
 }
 
 pub(super) struct SavedSubmission {
@@ -107,6 +109,8 @@ impl ThreadRecovery {
             session_id: Option<&'a acp_v2::SessionId>,
             draft: &'a [acp_v2::ContentBlock],
             queued: Vec<&'a [acp_v2::ContentBlock]>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            uncertain_steering: Vec<&'a [acp_v2::ContentBlock]>,
             submissions: Vec<(&'a [acp_v2::ContentBlock], &'a SubmissionState)>,
         }
 
@@ -116,6 +120,13 @@ impl ThreadRecovery {
             queued: recovery
                 .into_iter()
                 .flat_map(|recovery| &recovery.queued)
+                .filter(|queued| !queued.delivery_unknown)
+                .map(|queued| queued.content.as_slice())
+                .collect(),
+            uncertain_steering: recovery
+                .into_iter()
+                .flat_map(|recovery| &recovery.queued)
+                .filter(|queued| queued.delivery_unknown)
                 .map(|queued| queued.content.as_slice())
                 .collect(),
             submissions: saved_submissions
@@ -395,6 +406,24 @@ fn parse_cat_numbered_code(code: &str) -> Option<ParsedCatNumberedCode> {
         first_number: first_number?,
         line_count,
     })
+}
+
+fn command_card_text_style(window: &Window, cx: &App) -> MarkdownStyle {
+    let mut style =
+        MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
+    style.container_style.text.font_size = Some(rems_from_px(12_f32).into());
+    style.container_style.text.line_height = Some(rems_from_px(17_f32).into());
+    style.height_is_multiple_of_line_height = true;
+    // Wrap long lines so their continuation keeps the padding of the card.
+    style.code_block_overflow_x_scroll = false;
+    style
+}
+
+fn command_preview_text(command: &str) -> String {
+    match command.split_once('\n') {
+        Some((first, _)) => format!("{}…", strip_line_ending(first)),
+        None => command.to_string(),
+    }
 }
 
 fn strip_line_ending(line: &str) -> &str {
@@ -730,6 +759,14 @@ impl PermissionSelection {
     }
 }
 
+/// Where a message goes back to when its thread turns read-only before it is sent.
+enum ReturnUnsentTo {
+    /// The composer, which sending cleared.
+    Composer,
+    /// Its place in the queue it was taken from.
+    Queue { id: QueueEntryId, steer: bool },
+}
+
 pub struct ThreadView {
     pub(crate) root_thread_id: ThreadId,
     pub session_id: acp_v2::SessionId,
@@ -774,6 +811,8 @@ pub struct ThreadView {
     pub editor_expanded: bool,
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
+    /// Whether the thread was read-only when this view last looked.
+    thread_read_only: bool,
     pub message_queue: MessageQueue,
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
@@ -969,7 +1008,13 @@ pub fn open_markdown_in_workspace(
 impl ThreadView {
     pub(super) fn snapshot_recovery(&self, cx: &App) -> Option<ThreadRecovery> {
         let thread = self.thread.read(cx);
-        if !thread.uses_reported_activity() || !thread.is_observation_closed() {
+        let has_unresolved_steering = self
+            .message_queue
+            .iter()
+            .any(|entry| entry.delivery != QueueEntryDelivery::Queued);
+        if !has_unresolved_steering
+            && (!thread.uses_reported_activity() || !thread.is_observation_closed())
+        {
             return None;
         }
         let editor = self.message_editor.read(cx);
@@ -1005,6 +1050,7 @@ impl ThreadView {
                             editor.draft_content_blocks_snapshot(cx)
                         },
                         tracked_buffers: entry.tracked_buffers.clone(),
+                        delivery_unknown: entry.delivery != QueueEntryDelivery::Queued,
                     }
                 })
                 .collect(),
@@ -1024,6 +1070,12 @@ impl ThreadView {
                 window,
                 cx,
             );
+            if queued.delivery_unknown
+                && let Some(id) = self.message_queue.last_id()
+                && let Some(entry) = self.message_queue.entry_by_id_mut(id)
+            {
+                entry.delivery = QueueEntryDelivery::Unknown;
+            }
         }
         self.message_queue.pause();
     }
@@ -1057,8 +1109,53 @@ impl ThreadView {
         let session_id = thread.read(cx).session_id().clone();
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
 
-        subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe_in(&thread, window, |this, _, window, cx| {
+            this.sync_interactivity(window, cx);
+            cx.notify();
+        }));
         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe_global_in::<settings::SettingsStore>(
+            window,
+            |this, window, cx| {
+                let expand = AgentSettings::get_global(cx).expand_terminal_card;
+                let changed = this.entry_view_state.update(cx, |state, _| {
+                    state.set_expand_command_cards_by_default(expand)
+                });
+                if changed {
+                    let indices: Vec<_> = this
+                        .thread
+                        .read(cx)
+                        .entries()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, entry)| {
+                            let AgentThreadEntry::ToolCall(tool_call) = entry else {
+                                return None;
+                            };
+                            let is_command = matches!(tool_call.kind(), acp_v2::ToolKind::Execute)
+                                || tool_call.terminals().next().is_some();
+                            (is_command
+                                && this
+                                    .entry_view_state
+                                    .read(cx)
+                                    .is_tool_call_expanded(&tool_call.id))
+                            .then_some(index)
+                        })
+                        .collect();
+                    if expand {
+                        for index in indices {
+                            this.materialize_tool_call_views(index, window, cx);
+                        }
+                    }
+                    this.refresh_thread_search(window, cx);
+                    cx.notify();
+                }
+            },
+        ));
+        let thread_read_only = thread.read(cx).interactivity().is_read_only();
+        if let Some(config_options_view) = &config_options_view {
+            config_options_view.update(cx, |view, cx| view.set_read_only(thread_read_only, cx));
+        }
         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
             if matches!(
                 event,
@@ -1360,6 +1457,7 @@ impl ThreadView {
             title_editor_sync_version,
             title_edited: false,
             config_options_view,
+            thread_read_only,
             mode_selector,
             model_selector,
             profile_selector,
@@ -1608,12 +1706,74 @@ impl ThreadView {
         self.parent_session_id.is_some()
     }
 
+    /// Whether the user can't write in this thread: a subagent's thread belongs to
+    /// the agent, and an agent may open a session read-only.
+    pub(crate) fn is_read_only(&self, cx: &App) -> bool {
+        self.is_subagent() || self.thread.read(cx).interactivity().is_read_only()
+    }
+
+    /// Follows the thread's interactivity. While the thread is read-only, its
+    /// configuration can't change and none of its past prompts is being edited;
+    /// once it takes prompts again, what was queued meanwhile goes out.
+    fn sync_interactivity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let read_only = self.thread.read(cx).interactivity().is_read_only();
+        if read_only == self.thread_read_only {
+            return;
+        }
+        self.thread_read_only = read_only;
+        if let Some(config_options_view) = &self.config_options_view {
+            config_options_view.update(cx, |view, cx| view.set_read_only(read_only, cx));
+        }
+        if read_only {
+            self.editing_message = None;
+        } else {
+            let is_first_editor_focused = self
+                .message_queue
+                .first()
+                .is_some_and(|entry| entry.editor.focus_handle(cx).is_focused(window));
+            self.send_queued_message_after_generation_stopped(is_first_editor_focused, window, cx);
+        }
+    }
+
+    /// Puts back a message that was about to be sent when its thread turned
+    /// read-only, so that it goes out once the thread takes prompts again.
+    fn return_unsent_message(
+        &mut self,
+        return_to: ReturnUnsentTo,
+        content: Vec<acp_v2::ContentBlock>,
+        tracked_buffers: Vec<Entity<Buffer>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match return_to {
+            ReturnUnsentTo::Composer if self.message_editor.read(cx).is_empty(cx) => {
+                self.message_editor.update(cx, |editor, cx| {
+                    editor.set_message(content, window, cx);
+                });
+            }
+            // Text typed since stays in the composer.
+            ReturnUnsentTo::Composer => self.add_to_queue(content, tracked_buffers, window, cx),
+            ReturnUnsentTo::Queue { id, steer } => {
+                let entry = self.new_queue_entry(id, content, tracked_buffers, steer, window, cx);
+                self.message_queue.restore_after_failed_send(entry);
+                // It waits for the thread rather than for the user.
+                self.message_queue.resume();
+                self.sync_queue_flag_to_native_thread(cx);
+            }
+        }
+        cx.notify();
+    }
+
     fn has_visible_conversation(&self, cx: &App) -> bool {
+        let thread = self.thread.read(cx);
         self.generating_indicator_in_list
-            || self.thread.read(cx).entries().iter().any(|entry| {
+            || thread.entries().iter().any(|entry| {
                 !matches!(entry, AgentThreadEntry::UserMessage(message)
                     if message.content.source_blocks().is_empty())
             })
+            || thread
+                .subagents()
+                .any(|subagent| subagent.read(cx).subagent_association().is_some())
     }
 
     pub(super) fn can_edit_user_message(&self, index: usize, cx: &App) -> bool {
@@ -1678,13 +1838,6 @@ impl ThreadView {
         match &event.view_event {
             ViewEvent::NewDiff(tool_call_id) => {
                 if AgentSettings::get_global(cx).expand_edit_card {
-                    self.entry_view_state.update(cx, |state, _cx| {
-                        state.expand_tool_call(tool_call_id.clone());
-                    });
-                }
-            }
-            ViewEvent::NewTerminal(tool_call_id) => {
-                if AgentSettings::get_global(cx).expand_terminal_card {
                     self.entry_view_state.update(cx, |state, _cx| {
                         state.expand_tool_call(tool_call_id.clone());
                     });
@@ -2319,6 +2472,10 @@ impl ThreadView {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The draft stays in the composer until the thread takes prompts again.
+        if self.is_read_only(cx) {
+            return;
+        }
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -2527,6 +2684,25 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.send_content_returning_unsent(
+            contents_task,
+            is_native_command,
+            ReturnUnsentTo::Composer,
+            window,
+            cx,
+        );
+    }
+
+    fn send_content_returning_unsent(
+        &mut self,
+        contents_task: Task<
+            anyhow::Result<Option<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>>,
+        >,
+        is_native_command: bool,
+        return_to: ReturnUnsentTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let session_id = self.thread.read(cx).session_id().clone();
         let parent_session_id = self.thread.read(cx).parent_session_id().cloned();
         let agent_telemetry_id = self.thread.read(cx).connection().telemetry_id();
@@ -2550,6 +2726,14 @@ impl ThreadView {
             let Some((contents, tracked_buffers)) = contents_task.await? else {
                 return Ok(());
             };
+            // The thread may have turned read-only while the message was prepared.
+            // Nothing below yields before the message is sent.
+            if thread.read_with(cx, |thread, _| thread.interactivity().is_read_only())? {
+                this.update_in(cx, |this, window, cx| {
+                    this.return_unsent_message(return_to, contents, tracked_buffers, window, cx)
+                })?;
+                return Ok(());
+            }
 
             let uses_reported_activity =
                 thread.read_with(cx, |thread, _| thread.uses_reported_activity())?;
@@ -2699,6 +2883,10 @@ impl ThreadView {
     }
 
     pub fn interrupt_and_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Interrupting would cancel the running turn for a message that can't be sent.
+        if self.is_read_only(cx) {
+            return;
+        }
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -3004,6 +3192,9 @@ impl ThreadView {
                 });
             }
 
+            if thread.read_with(cx, |thread, _| thread.interactivity().is_read_only()) {
+                return anyhow::Ok(());
+            }
             thread
                 .update(cx, |thread, cx| thread.rewind(client_id, cx))
                 .await?;
@@ -3072,7 +3263,21 @@ impl ThreadView {
         // The ID must be allocated up front so the editor event subscription
         // can capture it before the entry (which owns the subscription) exists.
         let id = self.message_queue.next_id();
+        let entry = self.new_queue_entry(id, content, tracked_buffers, false, window, cx);
+        self.message_queue.enqueue(entry);
+        self.sync_queue_flag_to_native_thread(cx);
+        cx.notify();
+    }
 
+    fn new_queue_entry(
+        &mut self,
+        id: QueueEntryId,
+        content: Vec<acp_v2::ContentBlock>,
+        tracked_buffers: Vec<Entity<Buffer>>,
+        steer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> QueueEntry {
         let editor = cx.new(|cx| {
             let mut editor = MessageEditor::new(
                 self.workspace.clone(),
@@ -3098,16 +3303,15 @@ impl ThreadView {
                 this.handle_queue_editor_event(id, event, window, cx);
             });
 
-        self.message_queue.enqueue(QueueEntry {
+        QueueEntry {
             id,
             content,
             tracked_buffers,
-            steer: false,
+            steer,
+            delivery: QueueEntryDelivery::Queued,
             editor,
             _subscription: subscription,
-        });
-        self.sync_queue_flag_to_native_thread(cx);
-        cx.notify();
+        }
     }
 
     fn handle_queue_editor_event(
@@ -3147,6 +3351,9 @@ impl ThreadView {
         let Some(entry) = self.message_queue.entry_by_id(id) else {
             return;
         };
+        if entry.delivery != QueueEntryDelivery::Queued {
+            return;
+        }
         if !entry
             .content
             .iter()
@@ -3163,6 +3370,9 @@ impl ThreadView {
 
             this.update(cx, |this, cx| {
                 if let Some(entry) = this.message_queue.entry_by_id_mut(id) {
+                    if entry.delivery != QueueEntryDelivery::Queued {
+                        return;
+                    }
                     if !entry
                         .content
                         .iter()
@@ -3193,10 +3403,98 @@ impl ThreadView {
         removed
     }
 
-    fn toggle_queue_entry_steer(&mut self, id: QueueEntryId, cx: &mut Context<Self>) {
+    pub(super) fn toggle_queue_entry_steer(
+        &mut self,
+        id: QueueEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.message_queue.toggle_steer(id);
         self.sync_queue_flag_to_native_thread(cx);
+        self.steer_queued_message(window, cx);
         cx.notify();
+    }
+
+    fn can_steer(&self, cx: &App) -> bool {
+        !self.is_read_only(cx)
+            && (self.as_native_thread(cx).is_some() || {
+                let thread = self.thread.read(cx);
+                thread
+                    .connection()
+                    .supports_steering(thread.session_id(), cx)
+            })
+    }
+
+    fn steer_queued_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.as_native_thread(cx).is_some()
+            || self.is_loading_contents
+            || self.is_read_only(cx)
+            || self.thread.read(cx).status() != ThreadStatus::Generating
+        {
+            return;
+        }
+        let thread = self.thread.read(cx);
+        let connection = thread.connection().clone();
+        let session_id = thread.session_id().clone();
+        if !connection.supports_steering(&session_id, cx) {
+            return;
+        }
+        let Some(id) = self.message_queue.begin_steering() else {
+            return;
+        };
+        let Some(entry) = self.message_queue.entry_by_id(id) else {
+            return;
+        };
+        let content = entry.content.clone();
+        let request = connection.steer(
+            &session_id,
+            content,
+            uuid::Uuid::new_v4().to_string().into(),
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let response = request.await;
+            this.update_in(cx, |this, window, cx| {
+                match response {
+                    Ok(
+                        outcome @ (acp_thread::SteeringOutcome::Injected
+                        | acp_thread::SteeringOutcome::InjectedWithEcho),
+                    ) => {
+                        this.message_queue
+                            .finish_steering(id, QueueEntryDelivery::Queued);
+                        if let Some(entry) = this.message_queue.remove(id)
+                            && outcome == acp_thread::SteeringOutcome::Injected
+                        {
+                            this.thread.update(cx, |thread, cx| {
+                                thread.append_steered_user_message(entry.content, cx)
+                            });
+                        }
+                    }
+                    Ok(acp_thread::SteeringOutcome::PromptRequired) => {
+                        this.message_queue.require_prompt(id);
+                    }
+                    Err(error @ acp_thread::SteeringError::Refused(_)) => {
+                        this.message_queue
+                            .finish_steering(id, QueueEntryDelivery::Queued);
+                        this.handle_thread_error(anyhow::Error::new(error), cx);
+                    }
+                    Err(error @ acp_thread::SteeringError::DeliveryUnknown(_)) => {
+                        this.message_queue
+                            .finish_steering(id, QueueEntryDelivery::Unknown);
+                        this.handle_thread_error(anyhow::Error::new(error), cx);
+                    }
+                }
+                let editor_focused = this
+                    .message_queue
+                    .first()
+                    .is_some_and(|entry| entry.editor.focus_handle(cx).is_focused(window));
+                this.send_queued_message_after_generation_stopped(editor_focused, window, cx);
+                this.steer_queued_message(window, cx);
+                cx.notify();
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     pub fn sync_queue_flag_to_native_thread(&self, cx: &mut Context<Self>) {
@@ -3235,6 +3533,7 @@ impl ThreadView {
     ) -> bool {
         if self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle
             || self.is_loading_contents
+            || self.is_read_only(cx)
         {
             return false;
         }
@@ -3263,7 +3562,7 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.validate_queued_entry(id, cx) {
+        if self.is_read_only(cx) || !self.validate_queued_entry(id, cx) {
             return;
         }
         let is_generating = self.thread.read(cx).status() == acp_thread::ThreadStatus::Generating;
@@ -3312,6 +3611,7 @@ impl ThreadView {
         let cancelled = self.thread.update(cx, |thread, cx| thread.cancel(cx));
 
         let workspace = self.workspace.clone();
+        let (entry_id, entry_steer) = (entry.id, entry.steer);
 
         let should_be_following = self.should_be_following;
         let contents_task = cx.spawn_in(window, async move |this, cx| {
@@ -3335,7 +3635,16 @@ impl ThreadView {
             Ok(Some((entry.content, entry.tracked_buffers)))
         });
 
-        self.send_content(contents_task, is_native_command, window, cx);
+        self.send_content_returning_unsent(
+            contents_task,
+            is_native_command,
+            ReturnUnsentTo::Queue {
+                id: entry_id,
+                steer: entry_steer,
+            },
+            window,
+            cx,
+        );
     }
 
     pub fn move_queued_message_to_main_editor(
@@ -5068,6 +5377,7 @@ impl ThreadView {
             )
             .child(
                 Button::new("clear_queue", "Clear All")
+                    .disabled(self.message_queue.is_steering())
                     .label_size(LabelSize::Small)
                     .key_binding(
                         KeyBinding::for_action(&ClearMessageQueue, cx)
@@ -5785,21 +6095,68 @@ impl ThreadView {
         )
     }
 
+    /// Stands in for the composer of a thread the user can't write in, with the
+    /// configuration shown read-only. An agent that opened the session read-only
+    /// says why. A draft typed before stays in the composer for when the thread
+    /// takes prompts again.
+    fn render_read_only_composer(&self, cx: &Context<Self>) -> AnyElement {
+        let interactivity = self.thread.read(cx).interactivity();
+        let notice = (!self.is_subagent() && interactivity.is_read_only()).then(|| {
+            let reason = interactivity
+                .read_only_reason()
+                .cloned()
+                .unwrap_or_else(|| "This thread is read-only.".into());
+            let keeps_draft = !self.message_editor.read(cx).is_empty(cx);
+            h_flex()
+                .debug_selector(|| "read-only-thread-notice".into())
+                .w_full()
+                .items_start()
+                .gap_1p5()
+                .child(
+                    Icon::new(IconName::Lock)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            Label::new(reason)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .when(keeps_draft, |this| {
+                            this.child(
+                                Label::new("Your draft is kept.")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                        }),
+                )
+        });
+        v_flex()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .children(notice)
+            .child(
+                h_flex().children(
+                    self.config_options_view
+                        .clone()
+                        .filter(|view| view.read(cx).is_read_only()),
+                ),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn render_message_editor(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.is_subagent() {
-            return h_flex()
-                .px_2()
-                .py_1()
-                .children(
-                    self.config_options_view
-                        .clone()
-                        .filter(|view| view.read(cx).is_read_only()),
-                )
-                .into_any_element();
+        if self.is_read_only(cx) {
+            return self.render_read_only_composer(cx);
         }
 
         let focus_handle = self.message_editor.focus_handle(cx);
@@ -6015,6 +6372,34 @@ impl ThreadView {
 
     fn render_activity_status_label(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         let thread = self.thread.read(cx);
+        if thread.foreground_activity() == ForegroundActivity::Idle {
+            if let Some(count) = thread
+                .reported_background_count()
+                .filter(|count| *count > 0)
+            {
+                return Some(
+                    div()
+                        .id("activity-background")
+                        .child(
+                            Label::new(format!(
+                                "Foreground ended, {}{count} background task{} remain{}",
+                                if thread.reported_background_is_partial() {
+                                    "at least "
+                                } else {
+                                    ""
+                                },
+                                if count == 1 { "" } else { "s" },
+                                if count == 1 { "s" } else { "" }
+                            ))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                        )
+                        .tooltip(Tooltip::text(
+                            "The foreground response ended; background work remains.",
+                        )),
+                );
+            }
+        }
         let (id, label, tooltip): (_, SharedString, _) = match thread.foreground_activity() {
             ForegroundActivity::Unconfirmed => (
                 "activity-unconfirmed",
@@ -6081,8 +6466,8 @@ impl ThreadView {
                     cx,
                 )
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_queue_entry_steer(entry_id, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_queue_entry_steer(entry_id, window, cx);
             }))
     }
 
@@ -6096,7 +6481,7 @@ impl ThreadView {
 
         let queue_len = self.message_queue.len();
         let can_fast_track = self.message_queue.can_fast_track();
-        let is_native = self.as_native_thread(cx).is_some();
+        let can_steer = self.can_steer(cx);
 
         v_flex()
             .id("message_queue_list")
@@ -6115,6 +6500,9 @@ impl ThreadView {
                 let editor_focused = editor.focus_handle(cx).is_focused(_window);
                 let keybinding_size = rems_from_px(12_f32);
                 let steer_on = entry.steer;
+                let delivery_blocked = entry.delivery != QueueEntryDelivery::Queued;
+                let steering_pending = entry.delivery == QueueEntryDelivery::Steering;
+                let send_blocked = delivery_blocked || self.message_queue.is_steering();
 
                 h_flex()
                     .group("queue_entry")
@@ -6144,6 +6532,17 @@ impl ThreadView {
                             .min_w(rems_from_px(120_f32))
                             .child(editor.clone()),
                     )
+                    .when(delivery_blocked, |row| {
+                        row.child(
+                            Label::new(if entry.delivery == QueueEntryDelivery::Steering {
+                                "Sending steering message…"
+                            } else {
+                                "Delivery unknown — not sent again automatically"
+                            })
+                            .size(LabelSize::Small)
+                            .color(Color::Warning),
+                        )
+                    })
                     .child(if editor_focused {
                         h_flex()
                             .gap_1()
@@ -6151,6 +6550,7 @@ impl ThreadView {
                             .justify_end()
                             .child(
                                 IconButton::new(("edit", index), IconName::Pencil)
+                                    .disabled(steering_pending)
                                     .icon_size(IconSize::Small)
                                     .tooltip(|_window, cx| {
                                         Tooltip::with_meta(
@@ -6166,13 +6566,14 @@ impl ThreadView {
                                         );
                                     })),
                             )
-                            .when(is_native, |row| {
+                            .when(can_steer && !delivery_blocked, |row| {
                                 row.child(self.render_queue_steer_button(
                                     entry_id, index, is_next, steer_on, cx,
                                 ))
                             })
                             .child(
                                 Button::new(("send_now_focused", index), "Send Now")
+                                    .disabled(send_blocked)
                                     .label_size(LabelSize::Small)
                                     .style(ButtonStyle::Outlined)
                                     .key_binding(
@@ -6195,6 +6596,7 @@ impl ThreadView {
                             .justify_end()
                             .child(
                                 IconButton::new(("delete", index), IconName::Trash)
+                                    .disabled(steering_pending)
                                     .icon_size(IconSize::Small)
                                     .tooltip({
                                         let focus_handle = focus_handle.clone();
@@ -6218,6 +6620,7 @@ impl ThreadView {
                             )
                             .child(
                                 IconButton::new(("edit", index), IconName::Pencil)
+                                    .disabled(steering_pending)
                                     .icon_size(IconSize::Small)
                                     .tooltip({
                                         let focus_handle = focus_handle.clone();
@@ -6240,13 +6643,14 @@ impl ThreadView {
                                         );
                                     })),
                             )
-                            .when(is_native, |row| {
+                            .when(can_steer && !delivery_blocked, |row| {
                                 row.child(self.render_queue_steer_button(
                                     entry_id, index, is_next, steer_on, cx,
                                 ))
                             })
                             .child(
                                 Button::new(("send_now", index), "Send Now")
+                                    .disabled(send_blocked)
                                     .label_size(LabelSize::Small)
                                     .when(is_next, |this| this.style(ButtonStyle::Outlined))
                                     .when(is_next && message_editor.is_empty(cx), |this| {
@@ -7781,6 +8185,20 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
 
 impl ThreadView {
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
+        let thread = self.thread.read(cx);
+        let subagents_without_message = acp_subagents_without_message(thread, cx);
+        // These cards have no transcript entry. Keep them after the entries and
+        // generating indicator so transcript indices still map to their list items.
+        let first_card = thread.entries().len() + usize::from(self.generating_indicator_in_list);
+        let item_count = first_card + subagents_without_message.len();
+        let old_count = self.list_state.item_count();
+        if item_count != old_count {
+            self.list_state.splice(
+                old_count.min(item_count)..old_count,
+                item_count.saturating_sub(old_count),
+            );
+        }
+
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let centered_container = move |content: AnyElement| {
             h_flex().w_full().justify_center().child(
@@ -7798,10 +8216,16 @@ impl ThreadView {
                 if let Some(entry) = entries.get(index) {
                     let rendered = this.render_entry(index, entries.len(), entry, window, cx);
                     centered_container(rendered.into_any_element()).into_any_element()
-                } else if this.generating_indicator_in_list {
+                } else if index == entries.len() && this.generating_indicator_in_list {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
                         || this.has_pending_request_elicitation(cx);
                     let rendered = this.render_generating(confirmation, cx);
+                    centered_container(rendered.into_any_element()).into_any_element()
+                } else if let Some(card) = index
+                    .checked_sub(first_card)
+                    .and_then(|index| subagents_without_message.get(index))
+                {
+                    let rendered = this.render_acp_subagent_card(index, card, window, cx);
                     centered_container(rendered.into_any_element()).into_any_element()
                 } else {
                     Empty.into_any()
@@ -9670,8 +10094,9 @@ impl ThreadView {
     fn render_collapsible_command(
         &self,
         group: SharedString,
-        is_preview: bool,
+        collapsed: bool,
         command: Entity<Markdown>,
+        actions: Option<Div>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -9684,30 +10109,31 @@ impl ThreadView {
             .unwrap_or(&command_source)
             .to_string();
 
-        let mut style =
-            MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
-        style.container_style.text.font_size = Some(rems_from_px(12_f32).into());
-        style.container_style.text.line_height = Some(rems_from_px(17_f32).into());
-        style.height_is_multiple_of_line_height = true;
-        // Soft-wrap the command instead of horizontally scrolling it: the card is
-        // narrow, and in scroll mode a long command wraps anyway but its wrapped
-        // lines don't pick up the code block's left padding. Wrap mode lays the
-        // text out as a normal block inside the padded content box, so every
-        // line (wrapped or not) is padded consistently.
-        style.code_block_overflow_x_scroll = false;
-
-        let run_command_label = if is_preview {
-            Some(
-                h_flex().h_6().child(
-                    Label::new("Run Command")
+        if collapsed {
+            let first_line = command_preview_text(&command_text);
+            let selector = format!("command-preview-{group}");
+            let preview = div()
+                .debug_selector(move || selector.clone())
+                .min_w_0()
+                .overflow_hidden()
+                .px_1p5()
+                .child(
+                    Label::new(first_line)
                         .buffer_font(cx)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                ),
-            )
-        } else {
-            None
-        };
+                        .size(LabelSize::Small)
+                        .truncate(),
+                );
+            return if let Some(actions) = actions {
+                h_flex()
+                    .w_full()
+                    .child(div().flex_1().min_w_0().child(preview))
+                    .child(actions)
+            } else {
+                preview
+            };
+        }
+
+        let style = command_card_text_style(window, cx);
         // Suppress the code block's built-in copy button so we don't stack two
         // copy buttons on top of each other; the outer button below is the one
         // we want, because it copies the unfenced command text.
@@ -9723,13 +10149,34 @@ impl ThreadView {
             .tooltip_label("Copy Command")
             .visible_on_hover(group.clone());
 
-        v_flex()
+        let selector = format!("command-full-{group}");
+        let block = v_flex()
+            .debug_selector(move || selector.clone())
             .group(group)
             .relative()
             .p_1p5()
-            .when(is_preview, |this| this.pt_1().children(run_command_label))
-            .child(markdown_element)
-            .child(div().absolute().top_1().right_1().child(copy_button))
+            .bg(self.tool_card_header_bg(cx));
+        if let Some(actions) = actions {
+            block
+                .pt_1()
+                .child(
+                    h_flex()
+                        .h_6()
+                        .justify_between()
+                        .child(
+                            Label::new("Run Command")
+                                .buffer_font(cx)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .child(h_flex().gap_1().child(copy_button).child(actions)),
+                )
+                .child(markdown_element)
+        } else {
+            block
+                .child(markdown_element)
+                .child(div().absolute().top_1().right_1().child(copy_button))
+        }
     }
 
     fn render_terminal_tool_call(
@@ -9757,7 +10204,9 @@ impl ThreadView {
             .and_then(|id| self.thread.read(cx).permission_request(id));
         let generic_permissions =
             self.render_generic_tool_permissions(active_session_id, tool_call, cx);
-        let needs_confirmation = permission_request.is_some() || generic_permissions.is_some();
+        let needs_confirmation = permission_request.is_some()
+            || generic_permissions.is_some()
+            || matches!(tool_call.status(), ToolCallStatus::WaitingForConfirmation);
 
         let output = terminal_data.output();
         let command_finished = output.is_some()
@@ -9795,18 +10244,18 @@ impl ThreadView {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "current directory".to_string());
 
-        let command_element = self.render_collapsible_command(
-            header_group.clone(),
-            false,
-            tool_call.label.clone(),
-            window,
-            cx,
-        );
-
         let is_expanded = self
             .entry_view_state
             .read(cx)
             .is_tool_call_expanded(&tool_call.id);
+        let command_element = self.render_collapsible_command(
+            header_group.clone(),
+            !is_expanded && !needs_confirmation,
+            tool_call.label.clone(),
+            None,
+            window,
+            cx,
+        );
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
@@ -9847,17 +10296,20 @@ impl ThreadView {
         .rounded_corners(is_standalone, is_standalone && !has_content_below)
         .elapsed(time_elapsed)
         .running(!command_finished && !needs_confirmation)
-        .on_toggle_expand(cx.listener({
-            let id = tool_call.id.clone();
-            move |this, _event, window, cx| {
-                this.entry_view_state.update(cx, |state, _cx| {
-                    state.toggle_tool_call_expansion(&id);
-                });
-                this.materialize_tool_call_views(entry_ix, window, cx);
-                this.refresh_thread_search(window, cx);
-                cx.notify();
-            }
-        }))
+        .completed(command_finished)
+        .when(!needs_confirmation, |header| {
+            header.on_toggle_expand(cx.listener({
+                let id = tool_call.id.clone();
+                move |this, _event, window, cx| {
+                    this.entry_view_state.update(cx, |state, _cx| {
+                        state.toggle_tool_call_expansion(&id);
+                    });
+                    this.materialize_tool_call_views(entry_ix, window, cx);
+                    this.refresh_thread_search(window, cx);
+                    cx.notify();
+                }
+            }))
+        })
         .when(terminal_data.is_process_backed(), |header| {
             header.on_stop({
                 let terminal = terminal.clone();
@@ -9888,7 +10340,8 @@ impl ThreadView {
         .when_some(tool_call.sandbox_not_applied.as_ref(), |header, reason| {
             header.sandbox_warning(self.sandbox_not_applied_warning(reason, cx))
         })
-        .command_slot(command_element);
+        .command_slot(command_element)
+        .show_command_in_row(!is_expanded && !needs_confirmation);
 
         let terminal_content = terminal_view.filter(|_| is_expanded).map(|terminal_view| {
             let element = if terminal_view
@@ -10181,7 +10634,7 @@ impl ThreadView {
             .entry_view_state
             .read(cx)
             .is_tool_call_content_visible(tool_call)
-            || generic_permissions.is_some();
+            || needs_confirmation;
 
         let input_output_header = |label: SharedString| {
             Label::new(label)
@@ -10418,19 +10871,70 @@ impl ThreadView {
             None
         };
 
+        let command_header = || {
+            let disclosure = (!needs_confirmation).then(|| {
+                let icon = if is_open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                };
+                let button = IconButton::new(("expand-output", entry_ix), icon)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tab_index(0isize)
+                    .aria_label(if is_open {
+                        "Collapse command"
+                    } else {
+                        "Expand command"
+                    })
+                    .aria_expanded(is_open)
+                    .on_click(cx.listener({
+                        let id = tool_call.id.clone();
+                        move |this, _, window, cx| {
+                            this.entry_view_state
+                                .update(cx, |state, _| state.toggle_tool_call_expansion(&id));
+                            this.materialize_tool_call_views(entry_ix, window, cx);
+                            this.refresh_thread_search(window, cx);
+                            cx.notify();
+                        }
+                    }));
+                div()
+                    .debug_selector(move || format!("command-card-disclosure-{entry_ix}"))
+                    .child(button)
+            });
+            let status_icon = match tool_call.status() {
+                ToolCallStatus::Rejected | ToolCallStatus::Canceled | ToolCallStatus::Failed => {
+                    Some((IconName::Close, Color::Error))
+                }
+                ToolCallStatus::InProgress | ToolCallStatus::Pending => {
+                    Some((IconName::LoadCircle, Color::Muted))
+                }
+                ToolCallStatus::Completed => Some((IconName::Check, Color::Success)),
+                _ => None,
+            };
+            let actions =
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .children(disclosure)
+                    .children(status_icon.map(|(icon, color)| {
+                        div()
+                            .debug_selector(move || format!("command-card-status-{entry_ix}"))
+                            .child(Icon::new(icon).color(color).size(IconSize::Small))
+                    }));
+            self.render_collapsible_command(
+                card_header_id.clone(),
+                !is_open && !needs_confirmation,
+                tool_call.label.clone(),
+                Some(actions),
+                window,
+                cx,
+            )
+        };
         let body = v_flex()
             .map(|this| {
                 if is_terminal_tool {
-                    this.child(
-                        self.render_collapsible_command(
-                            card_header_id.clone(),
-                            true,
-                            tool_call.label.clone(),
-                            window,
-                            cx,
-                        )
-                        .bg(self.tool_card_header_bg(cx)),
-                    )
+                    this.child(command_header())
                 } else {
                     this.child(
                         h_flex()
@@ -12478,6 +12982,18 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if tool_call.kind() == &acp_v2::ToolKind::Execute {
+            return div()
+                .debug_selector(move || format!("command-output-{entry_ix}-{context_ix}"))
+                .w_full()
+                .border_t_1()
+                .border_color(self.tool_card_border_color(cx))
+                .p_1p5()
+                .bg(self.tool_card_header_bg(cx))
+                .child(self.render_markdown(markdown, command_card_text_style(window, cx), cx))
+                .into_any_element();
+        }
+
         let markdown_style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
         let output = self
             .render_numbered_read_file_output(
@@ -12771,6 +13287,7 @@ impl ThreadView {
                     .child(
                         h_flex()
                             .id(format!("subagent-title-{}", entry_ix))
+                            .debug_selector(move || format!("subagent-title-{entry_ix}"))
                             .px_1()
                             .min_w_0()
                             .size_full()
@@ -12871,7 +13388,11 @@ impl ThreadView {
                                         move |this, _, window, cx| {
                                             let expanded =
                                                 this.toggle_subagent_card_expansion(&card_id, cx);
-                                            this.materialize_tool_call_views(entry_ix, window, cx);
+                                            if matches!(card_id, SubagentCardId::ToolCall(_)) {
+                                                this.materialize_tool_call_views(
+                                                    entry_ix, window, cx,
+                                                );
+                                            }
                                             this.refresh_thread_search(window, cx);
                                             telemetry::event!("Subagent Toggled", expanded);
                                             cx.notify();
@@ -12997,8 +13518,13 @@ impl ThreadView {
                                     .title(message),
                             )
                         })
-                        .child(fullscreen_toggle)
                     })
+                    .when(
+                        is_expanded
+                            || (!has_expandable_content
+                                && matches!(card_id, SubagentCardId::AcpSession(_))),
+                        |this| this.child(fullscreen_toggle),
+                    )
                 }
             })
             .into_any_element()
@@ -13008,6 +13534,7 @@ impl ThreadView {
         let state = self.entry_view_state.read(cx);
         match card_id {
             SubagentCardId::ToolCall(id) => state.is_tool_call_expanded(id),
+            SubagentCardId::AcpSession(id) => state.is_acp_subagent_card_expanded(id),
             SubagentCardId::SessionMessage(id) => state.is_session_message_card_expanded(id),
         }
     }
@@ -13020,6 +13547,7 @@ impl ThreadView {
     ) -> bool {
         self.entry_view_state.update(cx, |state, _| match card_id {
             SubagentCardId::ToolCall(id) => state.toggle_tool_call_expansion(id),
+            SubagentCardId::AcpSession(id) => state.toggle_acp_subagent_card_expansion(id),
             SubagentCardId::SessionMessage(id) => state.toggle_session_message_card_expansion(id),
         });
         self.is_subagent_card_expanded(card_id, cx)
@@ -14627,12 +15155,12 @@ impl Render for ThreadView {
                 }
             }))
             .on_action(
-                cx.listener(|this, _: &ToggleSteerFirstQueuedMessage, _, cx| {
-                    if this.as_native_thread(cx).is_none() {
+                cx.listener(|this, _: &ToggleSteerFirstQueuedMessage, window, cx| {
+                    if !this.can_steer(cx) {
                         return;
                     }
                     if let Some(id) = this.message_queue.first_id() {
-                        this.toggle_queue_entry_steer(id, cx);
+                        this.toggle_queue_entry_steer(id, window, cx);
                     }
                 }),
             )
@@ -15177,6 +15705,20 @@ mod tests {
     use util::path;
     use util::paths::PathStyle;
     use workspace::MultiWorkspace;
+
+    #[test]
+    fn test_command_preview_marks_omitted_lines() {
+        assert_eq!(
+            command_preview_text("echo short\necho second"),
+            "echo short…"
+        );
+        assert_eq!(
+            command_preview_text("echo short\r\necho second"),
+            "echo short…"
+        );
+        let long = "x".repeat(500);
+        assert_eq!(command_preview_text(&long), long);
+    }
 
     #[test]
     fn submission_preview_and_copy_separate_attachments_but_not_adjacent_text() {

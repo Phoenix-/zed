@@ -11,8 +11,8 @@ use fs::{FileLock, FileLockKind, Fs, RemoveOptions, RenameOptions};
 use futures::StreamExt;
 use github_releases::AssetKind;
 use gpui::{
-    AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
-    TaskExt,
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription,
+    Task, TaskExt,
 };
 use http_client::HttpClient;
 use itertools::Itertools as _;
@@ -208,6 +208,8 @@ enum AgentServerStoreState {
         project_id: u64,
         upstream_client: Entity<RemoteClient>,
         worktree_store: Entity<WorktreeStore>,
+        /// The agents the remote machine's settings enable `auto_import_sessions` for.
+        auto_import_agent_ids: Vec<AgentId>,
     },
     Collab,
 }
@@ -290,6 +292,7 @@ impl AgentServerStore {
                     env: Default::default(),
                     default_config_options: HashMap::default(),
                     favorite_config_option_values: HashMap::default(),
+                    auto_import_sessions: None,
                 }),
             );
         });
@@ -527,8 +530,6 @@ impl AgentServerStore {
             }
         }
 
-        *old_settings = Some(new_settings);
-
         if let Some((project_id, downstream_client)) = downstream_client {
             downstream_client
                 .send(proto::ExternalAgentsUpdated {
@@ -538,9 +539,15 @@ impl AgentServerStore {
                         .keys()
                         .map(|name| name.to_string())
                         .collect(),
+                    auto_import_names: new_settings
+                        .auto_import_agent_ids()
+                        .iter()
+                        .map(|name| name.to_string())
+                        .collect(),
                 })
                 .log_err();
         }
+        *old_settings = Some(new_settings);
         cx.emit(AgentServersUpdated);
     }
 
@@ -622,6 +629,7 @@ impl AgentServerStore {
                 project_id,
                 upstream_client,
                 worktree_store,
+                auto_import_agent_ids: Vec::new(),
             },
             external_agents: HashMap::default(),
             remote_client_installation_leases: HashMap::default(),
@@ -647,13 +655,23 @@ impl AgentServerStore {
                 // sets up its handlers.
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
-                    let names = this.update(cx, |this, _| {
-                        this.external_agents()
-                            .map(|name| name.to_string())
-                            .collect()
+                    let (names, auto_import_names) = this.update(cx, |this, cx| {
+                        (
+                            this.external_agents()
+                                .map(|name| name.to_string())
+                                .collect(),
+                            this.auto_import_agent_ids(cx)
+                                .iter()
+                                .map(|name| name.to_string())
+                                .collect(),
+                        )
                     })?;
                     client
-                        .send(proto::ExternalAgentsUpdated { project_id, names })
+                        .send(proto::ExternalAgentsUpdated {
+                            project_id,
+                            names,
+                            auto_import_names,
+                        })
                         .log_err();
                     anyhow::Ok(())
                 })
@@ -696,6 +714,27 @@ impl AgentServerStore {
 
     pub fn external_agents(&self) -> impl Iterator<Item = &AgentId> {
         self.external_agents.keys()
+    }
+
+    /// The agents whose sessions are imported on their own, as the settings of the
+    /// machine the project's agents run on say. Projects shared over collab run
+    /// no agents.
+    pub fn auto_import_agent_ids(&self, cx: &App) -> Vec<AgentId> {
+        match &self.state {
+            AgentServerStoreState::Local { .. } => cx
+                .try_global::<SettingsStore>()
+                .map(|settings| {
+                    settings
+                        .get::<AllAgentServersSettings>(None)
+                        .auto_import_agent_ids()
+                })
+                .unwrap_or_default(),
+            AgentServerStoreState::Remote {
+                auto_import_agent_ids,
+                ..
+            } => auto_import_agent_ids.clone(),
+            AgentServerStoreState::Collab => Vec::new(),
+        }
     }
 
     async fn handle_get_agent_server_command(
@@ -814,13 +853,20 @@ impl AgentServerStore {
                 project_id,
                 upstream_client,
                 worktree_store,
-            } = &this.state
+                auto_import_agent_ids,
+            } = &mut this.state
             else {
                 debug_panic!(
                     "handle_external_agents_updated should not be called for a non-remote project"
                 );
                 bail!("unexpected ExternalAgentsUpdated message")
             };
+            *auto_import_agent_ids = envelope
+                .payload
+                .auto_import_names
+                .into_iter()
+                .map(|name| AgentId(name.into()))
+                .collect();
 
             let mut previous_entries = std::mem::take(&mut this.external_agents);
             let mut new_version_available_txs = HashMap::default();
@@ -2012,6 +2058,14 @@ impl AllAgentServersSettings {
         self.values()
             .any(|s| matches!(s, CustomAgentServerSettings::Registry { .. }))
     }
+
+    /// The agents whose sessions are imported on their own.
+    pub fn auto_import_agent_ids(&self) -> Vec<AgentId> {
+        self.iter()
+            .filter(|(_, settings)| settings.auto_import_sessions())
+            .map(|(name, _)| AgentId::new(name.clone()))
+            .collect()
+    }
 }
 
 #[derive(Clone, JsonSchema, Debug, PartialEq)]
@@ -2036,6 +2090,10 @@ pub enum CustomAgentServerSettings {
         ///
         /// Default: {}
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Whether to keep this agent's sessions in sync with the threads sidebar.
+        ///
+        /// Default: false
+        auto_import_sessions: bool,
     },
     Registry {
         /// Additional environment variables to pass to the agent.
@@ -2060,6 +2118,10 @@ pub enum CustomAgentServerSettings {
         ///
         /// Default: {}
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Whether to keep this agent's sessions in sync with the threads sidebar.
+        ///
+        /// Default: false
+        auto_import_sessions: bool,
     },
 }
 
@@ -2095,6 +2157,19 @@ impl CustomAgentServerSettings {
         }
     }
 
+    pub fn auto_import_sessions(&self) -> bool {
+        match self {
+            CustomAgentServerSettings::Custom {
+                auto_import_sessions,
+                ..
+            }
+            | CustomAgentServerSettings::Registry {
+                auto_import_sessions,
+                ..
+            } => *auto_import_sessions,
+        }
+    }
+
     pub fn favorite_config_option_values(&self, config_id: &str) -> Option<&[String]> {
         match self {
             CustomAgentServerSettings::Custom {
@@ -2121,6 +2196,7 @@ impl From<settings::CustomAgentServerSettings> for CustomAgentServerSettings {
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                auto_import_sessions,
             } => CustomAgentServerSettings::Custom {
                 command: AgentServerCommand {
                     path: PathBuf::from(shellexpand::tilde(&path.to_string_lossy()).as_ref()),
@@ -2130,17 +2206,20 @@ impl From<settings::CustomAgentServerSettings> for CustomAgentServerSettings {
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                auto_import_sessions: auto_import_sessions.unwrap_or(false),
             },
             settings::CustomAgentServerSettings::Registry {
                 env,
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                auto_import_sessions,
             } => CustomAgentServerSettings::Registry {
                 env,
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                auto_import_sessions: auto_import_sessions.unwrap_or(false),
             },
         }
     }
@@ -2291,6 +2370,7 @@ mod tests {
                                     default_mode: None,
                                     default_config_options: HashMap::default(),
                                     favorite_config_option_values: HashMap::default(),
+                                    auto_import_sessions: None,
                                 }
                                 .into(),
                             )

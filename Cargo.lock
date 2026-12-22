@@ -1415,6 +1415,7 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
+ "sha2 0.10.9",
  "smol",
  "tempfile",
  "util",
@@ -17214,6 +17215,7 @@ dependencies = [
  "ui",
  "unicode-segmentation",
  "util",
+ "uuid",
  "workspace",
  "zed_actions",
 ]

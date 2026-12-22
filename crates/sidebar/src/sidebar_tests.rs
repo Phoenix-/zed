@@ -1,10 +1,14 @@
 use super::*;
-use acp_thread::{AcpThread, PermissionOptions, StubAgentConnection};
+use acp_thread::{
+    AcpThread, PermissionOptions, ReportedSessionState, SessionStateSnapshot, StubAgentConnection,
+};
 use agent::ThreadStore;
 use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
 use agent_settings::AgentSettings;
 use agent_ui::{
     ThreadId,
+    session_activity_store::SessionActivityStore,
+    session_auto_import::SessionSource,
     terminal_thread_metadata_store::{
         TerminalThreadMetadata, TerminalThreadMetadataStore, TestTerminalMetadataDbName,
     },
@@ -137,6 +141,23 @@ fn has_thread_entry(sidebar: &Sidebar, session_id: &acp::SessionId) -> bool {
 }
 
 #[track_caller]
+fn thread_row_status(sidebar: &Sidebar, session_id: &acp::SessionId) -> AgentThreadStatus {
+    sidebar
+        .contents
+        .entries
+        .iter()
+        .find_map(|entry| match entry {
+            ListEntry::Thread(thread)
+                if thread.metadata.session_id.as_ref() == Some(session_id) =>
+            {
+                Some(thread.status)
+            }
+            _ => None,
+        })
+        .expect("thread row")
+}
+
+#[track_caller]
 fn assert_project_header_has_threads(
     sidebar: &Entity<Sidebar>,
     project_name: &str,
@@ -202,6 +223,7 @@ fn assert_remote_project_integration_sidebar_state(
                     "expected the only sidebar project header to be `project`"
                 );
             }
+            ListEntry::SessionGroupHeader { .. } => panic!("unexpected session group"),
             ListEntry::Thread(thread)
                 if thread.metadata.session_id.as_ref() == Some(main_thread_id) =>
             {
@@ -1474,9 +1496,25 @@ fn visible_entries_as_strings(
                         };
                         format!("{} [{}]{}", icon, label, selected)
                     }
+                    ListEntry::SessionGroupHeader { key, name, .. } => {
+                        let icon = if sidebar.collapsed_session_groups.contains(key) { ">" } else { "v" };
+                        format!("  {icon} [{name}]{selected}")
+                    }
                     ListEntry::Thread(thread) => {
                         let title = thread.metadata.display_title();
                         let worktree = format_linked_worktree_chips(&thread.worktrees);
+                        let tree = sidebar.contents.thread_tree.get(&thread.metadata.thread_id);
+                        let indent = "  ".repeat(tree.map_or(0, |tree| tree.depth));
+                        let disclosure = match tree {
+                            Some(tree) if tree.child_count > 0 && tree.collapsed => "> ",
+                            Some(tree) if tree.child_count > 0 => "v ",
+                            _ => "",
+                        };
+                        let hint = crate::open_elsewhere::caption(
+                            tree.and_then(|tree| tree.parent_hint.clone()),
+                            crate::open_elsewhere::holder(&thread.metadata, cx).as_ref(),
+                        )
+                        .map_or(String::new(), |caption| format!(" ({caption})"));
 
                         {
                             let live = if thread.is_live { " *" } else { "" };
@@ -1494,7 +1532,9 @@ fn visible_entries_as_strings(
                             } else {
                                 ""
                             };
-                            format!("  {title}{worktree}{live}{status_str}{notified}{selected}")
+                            format!(
+                                "  {indent}{disclosure}{title}{worktree}{live}{status_str}{notified}{hint}{selected}"
+                            )
                         }
                     }
                     ListEntry::Terminal(terminal) => {
@@ -7475,7 +7515,9 @@ async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_ag
                     thread.metadata.thread_id,
                     thread.metadata.display_title(),
                 )),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::SessionGroupHeader { .. }
+                | ListEntry::Terminal(_) => None,
             })
             .expect("sidebar should have a thread entry")
     });
@@ -7561,7 +7603,9 @@ async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_ag
             .iter()
             .find_map(|entry| match entry {
                 ListEntry::Thread(thread) => Some(thread),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::SessionGroupHeader { .. }
+                | ListEntry::Terminal(_) => None,
             })
             .expect("renamed thread should match the search");
         let title = thread.metadata.display_title();
@@ -7600,7 +7644,9 @@ async fn test_rename_selected_thread_action_renames_selected_thread(cx: &mut Tes
             .enumerate()
             .find_map(|(ix, entry)| match entry {
                 ListEntry::Thread(thread) => Some((ix, thread.metadata.thread_id)),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. }
+                | ListEntry::SessionGroupHeader { .. }
+                | ListEntry::Terminal(_) => None,
             })
             .expect("sidebar should have a thread entry")
     });
@@ -9665,6 +9711,7 @@ async fn test_clicking_worktree_thread_does_not_briefly_render_as_separate_proje
         let mut saw_expected_thread = false;
         for entry in &sidebar.contents.entries {
             match entry {
+                ListEntry::SessionGroupHeader { .. } => panic!("unexpected session group"),
                 ListEntry::ProjectHeader { label, .. } => {
                     assert_eq!(
                         label.as_ref(),
@@ -18407,6 +18454,1242 @@ fn sidebar_painted_background_at(position: Point<Pixels>, cx: &mut VisualTestCon
             .expect("solid background at pointer");
         u32::from(Rgba::from(color))
     })
+}
+
+fn set_thread_parent(child: &str, parent: &str, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        agent_ui::thread_parent_store::ThreadParentStore::global(cx).update(cx, |store, cx| {
+            store.set_parent_session_id(
+                agent_ui::session_auto_import::SessionSource::local(agent::ZED_AGENT_ID.clone()),
+                acp::SessionId::new(child),
+                Some(acp::SessionId::new(parent)),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+}
+
+fn thread_id_for_session(session_id: &str, cx: &mut TestAppContext) -> ThreadId {
+    cx.update(|cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new(session_id))
+            .map(|thread| thread.thread_id)
+            .expect("thread for session")
+    })
+}
+
+fn save_minute_thread(
+    session_id: &str,
+    title: &str,
+    minute: u32,
+    project: &Entity<project::Project>,
+    cx: &mut TestAppContext,
+) {
+    save_thread_metadata(
+        acp::SessionId::new(session_id),
+        Some(title.to_string().into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 11, 7, 10, minute, 0).unwrap(),
+        None,
+        None,
+        project,
+        cx,
+    );
+}
+
+#[gpui::test]
+async fn test_child_threads_nest_under_their_parents(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    cx.update(agent_ui::thread_parent_store::ThreadParentStore::init_global);
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    save_minute_thread("coordinator", "Coordinator", 1, &project, cx);
+    save_minute_thread("solo", "Solo", 2, &project, cx);
+    save_minute_thread("coder-1", "Coder 1", 3, &project, cx);
+    save_minute_thread("reviewer", "Reviewer", 4, &project, cx);
+    save_minute_thread("coder-2", "Coder 2", 5, &project, cx);
+    save_minute_thread("orphan", "Orphan", 6, &project, cx);
+    set_thread_parent("coder-1", "coordinator", cx);
+    set_thread_parent("coder-2", "coordinator", cx);
+    set_thread_parent("reviewer", "coder-1", cx);
+    set_thread_parent("orphan", "missing", cx);
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [my-project]",
+            "  Orphan (from an unknown thread)",
+            "  v Coordinator",
+            "    Coder 2",
+            "    v Coder 1",
+            "      Reviewer",
+            "  Solo",
+        ]
+    );
+
+    let coordinator = thread_id_for_session("coordinator", cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.toggle_thread_tree(coordinator, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            //
+            "v [my-project]",
+            "  Orphan (from an unknown thread)",
+            "  > Coordinator",
+            "  Solo",
+        ]
+    );
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.toggle_thread_tree(coordinator, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(visible_entries_as_strings(&sidebar, cx).len(), 7);
+}
+
+#[gpui::test]
+async fn test_keyboard_navigates_thread_trees(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    cx.update(agent_ui::thread_parent_store::ThreadParentStore::init_global);
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    save_minute_thread("coordinator", "Coordinator", 1, &project, cx);
+    save_minute_thread("coder", "Coder", 2, &project, cx);
+    set_thread_parent("coder", "coordinator", cx);
+    focus_sidebar(&sidebar, cx);
+    sidebar.update_in(cx, |sidebar, _window, _cx| sidebar.selection = Some(2));
+
+    // From a child, Left moves to its parent, then collapses it.
+    cx.dispatch_action(SelectParent);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  v Coordinator  <== selected",
+            "    Coder"
+        ]
+    );
+    cx.dispatch_action(SelectParent);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  > Coordinator  <== selected"]
+    );
+
+    // Right expands it, then moves to its first child.
+    cx.dispatch_action(SelectChild);
+    cx.run_until_parked();
+    cx.dispatch_action(SelectChild);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  v Coordinator",
+            "    Coder  <== selected"
+        ]
+    );
+}
+
+/// Saves Solo and a Coordinator → Coder → Reviewer chain, Reviewer most recent.
+fn save_thread_chain(project: &Entity<project::Project>, cx: &mut TestAppContext) {
+    save_minute_thread("solo", "Solo", 0, project, cx);
+    save_minute_thread("coordinator", "Coordinator", 1, project, cx);
+    save_minute_thread("coder", "Coder", 2, project, cx);
+    save_minute_thread("reviewer", "Reviewer", 3, project, cx);
+    set_thread_parent("coder", "coordinator", cx);
+    set_thread_parent("reviewer", "coder", cx);
+}
+
+#[gpui::test]
+async fn test_collapsed_parents_hide_the_active_thread(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    cx.update(agent_ui::thread_parent_store::ThreadParentStore::init_global);
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_thread_chain(&project, cx);
+
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let coordinator = thread_id_for_session("coordinator", cx);
+    let reviewer = thread_id_for_session("reviewer", cx);
+    for active_thread in [None, Some(reviewer)] {
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.active_entry = active_thread.map(|thread_id| ActiveEntry::Thread {
+                thread_id,
+                session_id: Some(acp::SessionId::new("reviewer")),
+                workspace: workspace.clone(),
+            });
+            sidebar.toggle_thread_tree(coordinator, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            visible_entries_as_strings(&sidebar, cx),
+            vec!["v [my-project]", "  > Coordinator", "  Solo"],
+            "active thread: {active_thread:?}"
+        );
+
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.toggle_thread_tree(coordinator, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            visible_entries_as_strings(&sidebar, cx),
+            vec![
+                "v [my-project]",
+                "  v Coordinator",
+                "    v Coder",
+                "      Reviewer",
+                "  Solo"
+            ]
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_toggling_a_thread_tree_keeps_the_selection_on_a_shown_row(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    cx.update(agent_ui::thread_parent_store::ThreadParentStore::init_global);
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_thread_chain(&project, cx);
+    focus_sidebar(&sidebar, cx);
+    let coordinator = thread_id_for_session("coordinator", cx);
+
+    // A selected thread that gets hidden hands the selection to the thread
+    // that hides it.
+    sidebar.update_in(cx, |sidebar, _window, cx| {
+        sidebar.selection = Some(3);
+        sidebar.toggle_thread_tree(coordinator, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  > Coordinator  <== selected", "  Solo"]
+    );
+
+    // The keyboard carries on from there.
+    cx.dispatch_action(SelectChild);
+    cx.run_until_parked();
+    cx.dispatch_action(SelectChild);
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  v Coordinator",
+            "    v Coder  <== selected",
+            "      Reviewer",
+            "  Solo"
+        ]
+    );
+
+    // A selected row below the toggled thread stays selected as it moves.
+    sidebar.update_in(cx, |sidebar, _window, cx| {
+        sidebar.selection = Some(4);
+        sidebar.toggle_thread_tree(coordinator, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  > Coordinator", "  Solo  <== selected"]
+    );
+    sidebar.update_in(cx, |sidebar, _window, cx| {
+        sidebar.toggle_thread_tree(coordinator, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  v Coordinator",
+            "    v Coder",
+            "      Reviewer",
+            "  Solo  <== selected"
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_children_of_archived_threads_name_their_parent(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    cx.update(agent_ui::thread_parent_store::ThreadParentStore::init_global);
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_thread_chain(&project, cx);
+
+    let coordinator = thread_id_for_session("coordinator", cx);
+    cx.update(|_window, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.archive(coordinator, None, cx))
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  v Coder (from Coordinator (archived))",
+            "    Reviewer",
+            "  Solo"
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_child_threads_in_another_project_show_their_parent(cx: &mut TestAppContext) {
+    let (fs, project_a) = init_multi_project_test(&["/project-a", "/project-b"], cx).await;
+    cx.update(agent_ui::thread_parent_store::ThreadParentStore::init_global);
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let workspace_b = add_test_project("/project-b", &fs, &multi_workspace, cx).await;
+    let project_b = workspace_b.read_with(cx, |workspace, _| workspace.project().clone());
+
+    save_minute_thread("coordinator", "Coordinator", 1, &project_a, cx);
+    save_minute_thread("coder", "Coder", 2, &project_a, cx);
+    save_minute_thread("remote-coder", "Coder in project B", 3, &project_b, cx);
+    set_thread_parent("coder", "coordinator", cx);
+    set_thread_parent("remote-coder", "coordinator", cx);
+
+    let entries = visible_entries_as_strings(&sidebar, cx);
+    assert!(
+        entries.contains(&"  Coder in project B (from Coordinator)".to_string()),
+        "{entries:#?}"
+    );
+    assert!(
+        entries.contains(&"  v Coordinator".to_string())
+            && entries.contains(&"    Coder".to_string()),
+        "{entries:#?}"
+    );
+}
+
+#[gpui::test]
+async fn test_groups_without_child_threads_render_flat(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    cx.update(agent_ui::thread_parent_store::ThreadParentStore::init_global);
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    save_minute_thread("first", "First", 1, &project, cx);
+    save_minute_thread("second", "Second", 2, &project, cx);
+
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [my-project]", "  Second", "  First"]
+    );
+    assert!(sidebar.read_with(cx, |sidebar, _| sidebar.contents.thread_tree.is_empty()));
+}
+
+fn list_open_elsewhere(sessions: &[(&str, Option<&str>)], cx: &mut gpui::VisualTestContext) {
+    cx.update(|_window, cx| {
+        agent_ui::open_elsewhere_store::OpenElsewhereStore::try_global(cx)
+            .expect("open-elsewhere store")
+            .update(cx, |store, cx| {
+                store.apply_listing(
+                    &agent_ui::session_auto_import::SessionSource::local(
+                        agent::ZED_AGENT_ID.clone(),
+                    ),
+                    sessions.iter().map(|(session, holder)| {
+                        (
+                            acp::SessionId::new(*session),
+                            holder.map(|holder| SharedString::from(holder.to_string())),
+                        )
+                    }),
+                    true,
+                    cx,
+                );
+            });
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_threads_open_in_other_apps_say_where(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    cx.update(|cx| {
+        agent_ui::thread_parent_store::ThreadParentStore::init_global(cx);
+        agent_ui::open_elsewhere_store::OpenElsewhereStore::init_global(cx);
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_minute_thread("coordinator", "Coordinator", 1, &project, cx);
+    save_minute_thread("desktop", "Busy in Codex Desktop", 2, &project, cx);
+    save_minute_thread("orphan", "Orphan in a terminal", 3, &project, cx);
+    set_thread_parent("orphan", "missing", cx);
+
+    // The marks show on the next render, without rebuilding the list.
+    let notifications = std::rc::Rc::new(std::cell::Cell::new(0));
+    cx.update(|_window, cx| {
+        let notifications = notifications.clone();
+        cx.observe(&sidebar, move |_, _| {
+            notifications.set(notifications.get() + 1)
+        })
+        .detach();
+    });
+    list_open_elsewhere(
+        &[
+            ("coordinator", None),
+            ("desktop", Some("Codex Desktop")),
+            ("orphan", Some("a terminal codex (pid 20796)")),
+        ],
+        cx,
+    );
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  Orphan in a terminal (from an unknown thread • open in a terminal codex (pid 20796))",
+            "  Busy in Codex Desktop (open in Codex Desktop)",
+            "  Coordinator",
+        ]
+    );
+    assert!(notifications.get() > 0);
+
+    // The next listing doesn't mark them anymore.
+    notifications.set(0);
+    list_open_elsewhere(
+        &[("coordinator", None), ("desktop", None), ("orphan", None)],
+        cx,
+    );
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec![
+            "v [my-project]",
+            "  Orphan in a terminal (from an unknown thread)",
+            "  Busy in Codex Desktop",
+            "  Coordinator",
+        ]
+    );
+    assert!(notifications.get() > 0);
+}
+
+#[gpui::test]
+async fn test_remote_projects_import_the_remote_machines_agents(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+    server_cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+    let app_state = cx.update(|cx| {
+        let app_state = workspace::AppState::test(cx);
+        workspace::init(app_state.clone(), cx);
+        <dyn fs::Fs>::set_global(app_state.fs.clone(), cx);
+        agent_ui::session_auto_import::init(cx);
+        app_state
+    });
+    let server_fs = FakeFs::new(server_cx.executor());
+    server_fs
+        .insert_tree("/project", serde_json::json!({ "src": {} }))
+        .await;
+    let (project, _headless, remote_connection) = start_remote_project(
+        &server_fs,
+        Path::new("/project"),
+        &app_state,
+        None,
+        cx,
+        server_cx,
+    )
+    .await;
+
+    // A thread imported earlier from the remote machine's agent.
+    cx.update(|cx| {
+        let metadata = ThreadMetadata {
+            thread_id: ThreadId::new(),
+            session_id: Some(acp::SessionId::new("remote-session")),
+            agent_id: AgentId::new("remote-agent"),
+            title: Some("Imported from the remote machine".into()),
+            title_override: None,
+            updated_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 11, 12, 10, 0, 0).unwrap(),
+            created_at: None,
+            interacted_at: None,
+            worktree_paths: project.read(cx).worktree_paths(cx),
+            archived: false,
+            remote_connection: Some(remote_connection.clone()),
+        };
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx));
+    });
+    cx.run_until_parked();
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    // The window's agent connections, and each connection they were asked for.
+    let requested = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let connections = cx.update(|_window, cx| {
+        let connections = cx.new(|cx| {
+            agent_ui::agent_connection_store::AgentConnectionStore::new(project.clone(), cx)
+        });
+        let requested = requested.clone();
+        let mut connecting = std::collections::HashSet::<&str>::new();
+        cx.observe(&connections, move |connections, cx| {
+            for agent in ["remote-agent", "other-remote-agent"] {
+                let key = agent_ui::Agent::Custom {
+                    id: AgentId::new(agent),
+                };
+                if connections.read(cx).entry(&key).is_some() {
+                    if connecting.insert(agent) {
+                        requested.borrow_mut().push(agent.to_string());
+                    }
+                } else {
+                    connecting.remove(agent);
+                }
+            }
+        })
+        .detach();
+        connections
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        *requested.borrow(),
+        Vec::<String>::new(),
+        "the remote machine hasn't named its agents yet"
+    );
+    // The stored thread shows before any agent is connected.
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [project]", "  Imported from the remote machine"]
+    );
+
+    // The remote machine's settings choose the agents its window imports.
+    server_cx.update(|cx| {
+        SettingsStore::update_global(cx, |settings_store, cx| {
+            settings_store
+                .set_server_settings(
+                    &serde_json::json!({
+                        "agent_servers": {
+                            "remote-agent": {
+                                "type": "custom",
+                                "command": "remote-cli",
+                                "auto_import_sessions": true
+                            },
+                            "other-remote-agent": {
+                                "type": "custom",
+                                "command": "other-cli"
+                            }
+                        }
+                    })
+                    .to_string(),
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    server_cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(*requested.borrow(), vec!["remote-agent".to_string()]);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [project]", "  Imported from the remote machine"]
+    );
+    drop(connections);
+}
+
+#[gpui::test]
+async fn test_failed_auto_import_connections_are_retried_when_their_backoff_expires(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project("/my-project", cx).await;
+    // A registry agent that isn't in the registry can't connect.
+    cx.update(|cx| {
+        agent_ui::session_auto_import::init(cx);
+        SettingsStore::update_global(cx, |settings_store, cx| {
+            settings_store
+                .set_user_settings(
+                    &serde_json::json!({
+                        "agent_servers": {
+                            "unavailable": {
+                                "type": "registry",
+                                "auto_import_sessions": true
+                            }
+                        }
+                    })
+                    .to_string(),
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    cx.run_until_parked();
+
+    let requests = std::rc::Rc::new(std::cell::Cell::new(0));
+    let connections = cx.update(|cx| {
+        let connections = cx.new(|cx| {
+            agent_ui::agent_connection_store::AgentConnectionStore::new(project.clone(), cx)
+        });
+        let requests = requests.clone();
+        let mut connecting = false;
+        cx.observe(&connections, move |connections, cx| {
+            let entry = connections.read(cx).entry(&agent_ui::Agent::Custom {
+                id: AgentId::new("unavailable"),
+            });
+            if entry.is_some() && !connecting {
+                requests.set(requests.get() + 1);
+            }
+            connecting = entry.is_some();
+        })
+        .detach();
+        connections
+    });
+    cx.run_until_parked();
+    assert_eq!(requests.get(), 1);
+
+    // Nothing else changes, yet each attempt follows when its backoff expires,
+    // until the importer gives up.
+    for (wait, attempts) in [(29, 1), (1, 2), (60, 3), (15 * 60, 3)] {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(wait));
+        cx.run_until_parked();
+        assert_eq!(requests.get(), attempts, "after another {wait} s");
+    }
+    drop(connections);
+}
+
+#[gpui::test]
+async fn test_imported_session_activity_shows_without_a_loaded_conversation(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project("/project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    cx.update(|_, cx| agent_ui::session_activity_store::init(cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    let session_id = acp::SessionId::new(Arc::from("imported-session"));
+    save_thread_metadata(
+        session_id.clone(),
+        Some("Imported Session".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
+
+    let set_state = |state: ReportedSessionState, revision: u64, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let store = SessionActivityStore::try_global(cx).expect("activity store");
+            store.update(cx, |store, cx| {
+                store.set_live_snapshot(
+                    &source,
+                    session_id.clone(),
+                    Some(SessionStateSnapshot {
+                        state,
+                        epoch: "conductor".into(),
+                        revision,
+                        background: None,
+                        background_known: None,
+                        background_malformed: false,
+                        background_known_malformed: false,
+                    }),
+                    cx,
+                );
+            });
+        });
+        sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+        cx.run_until_parked();
+    };
+    let status = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    ListEntry::Thread(thread)
+                        if thread.metadata.session_id.as_ref() == Some(&session_id) =>
+                    {
+                        Some(thread.status)
+                    }
+                    _ => None,
+                })
+                .expect("imported thread row")
+        })
+    };
+
+    set_state(ReportedSessionState::Running, 1, cx);
+    assert_eq!(status(cx), AgentThreadStatus::Running);
+
+    set_state(ReportedSessionState::RequiresAction, 2, cx);
+    assert_eq!(status(cx), AgentThreadStatus::WaitingForConfirmation);
+
+    set_state(ReportedSessionState::Idle, 3, cx);
+    assert_eq!(status(cx), AgentThreadStatus::Completed);
+    cx.update(|_, cx| {
+        let store = SessionActivityStore::try_global(cx).expect("activity store");
+        store.update(cx, |store, cx| {
+            let snapshot = SessionStateSnapshot::from_value(&serde_json::json!({
+                "state": "idle", "epoch": "conductor", "revision": 4,
+                "backgroundKnown": [{"type":"_codex_terminal"}]
+            }))
+            .expect("valid activity");
+            store.set_live_snapshot(&source, session_id.clone(), Some(snapshot), cx);
+        });
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+    assert_eq!(status(cx), AgentThreadStatus::Background);
+}
+
+#[gpui::test]
+async fn test_imported_session_disconnect_is_unconfirmed_and_rebinds(cx: &mut TestAppContext) {
+    let project = init_test_project("/project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    cx.update(|_, cx| agent_ui::session_activity_store::init(cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    let session_id = acp::SessionId::new(Arc::from("imported-disconnect"));
+    save_thread_metadata(
+        session_id.clone(),
+        Some("Imported Disconnect".into()),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        None,
+        None,
+        &project,
+        cx,
+    );
+    let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
+    let set_state =
+        |state: ReportedSessionState, epoch: &str, revision: u64, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let store = SessionActivityStore::try_global(cx).expect("activity store");
+                store.update(cx, |store, cx| {
+                    store.set_live_snapshot(
+                        &source,
+                        session_id.clone(),
+                        Some(SessionStateSnapshot {
+                            state,
+                            epoch: epoch.into(),
+                            revision,
+                            background: None,
+                            background_known: None,
+                            background_malformed: false,
+                            background_known_malformed: false,
+                        }),
+                        cx,
+                    );
+                });
+            });
+            sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+            cx.run_until_parked();
+        };
+
+    set_state(ReportedSessionState::Running, "one", 1, cx);
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| thread_row_status(sidebar, &session_id)),
+        AgentThreadStatus::Running
+    );
+
+    cx.update(|_, cx| {
+        let store = SessionActivityStore::try_global(cx).expect("activity store");
+        store.update(cx, |store, cx| store.forget_source(&source, cx));
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| thread_row_status(sidebar, &session_id)),
+        AgentThreadStatus::Unconfirmed,
+        "disconnect must not make an unopened row look completed"
+    );
+
+    let key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_collapse(&key, window, cx);
+    });
+    cx.run_until_parked();
+    let (has_running, waiting_count) = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader {
+                    has_running_threads,
+                    waiting_thread_count,
+                    ..
+                } => Some((*has_running_threads, *waiting_thread_count)),
+                _ => None,
+            })
+            .expect("project header")
+    });
+    assert!(!has_running);
+    assert_eq!(waiting_count, 0);
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_collapse(&key, window, cx);
+    });
+    cx.run_until_parked();
+    set_state(ReportedSessionState::Running, "two", 1, cx);
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| thread_row_status(sidebar, &session_id)),
+        AgentThreadStatus::Running,
+        "a new epoch can bind after disconnect tombstones the session"
+    );
+}
+
+#[gpui::test]
+async fn test_loaded_extension_thread_uses_aggregate_activity(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+
+    let thread = panel.read_with(cx, |panel, cx| {
+        panel
+            .active_agent_thread(cx)
+            .expect("loaded extension thread")
+    });
+    let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+    save_test_thread_metadata(&session_id, &project, cx).await;
+    thread.update(cx, |thread, cx| {
+        thread.enable_reported_activity(cx);
+        thread
+            .apply_live_session_state(
+                SessionStateSnapshot {
+                    state: ReportedSessionState::Running,
+                    epoch: "conductor".into(),
+                    revision: 1,
+                    background: None,
+                    background_known: None,
+                    background_malformed: false,
+                    background_known_malformed: false,
+                },
+                cx,
+            )
+            .expect("running snapshot");
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+
+    thread.read_with(cx, |thread, _| {
+        assert_eq!(
+            agent_thread_status(thread, true),
+            AgentThreadStatus::Running,
+            "a local approval must not hide authoritative running work"
+        );
+    });
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| thread_row_status(sidebar, &session_id)),
+        AgentThreadStatus::Running
+    );
+
+    thread.update(cx, |thread, cx| {
+        thread
+            .apply_live_session_state(
+                SessionStateSnapshot {
+                    state: ReportedSessionState::RequiresAction,
+                    epoch: "conductor".into(),
+                    revision: 2,
+                    background: None,
+                    background_known: None,
+                    background_malformed: false,
+                    background_known_malformed: false,
+                },
+                cx,
+            )
+            .expect("requires-action snapshot");
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+
+    thread.read_with(cx, |thread, _| {
+        assert_eq!(
+            agent_thread_status(thread, false),
+            AgentThreadStatus::WaitingForConfirmation
+        );
+    });
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| thread_row_status(sidebar, &session_id)),
+        AgentThreadStatus::WaitingForConfirmation
+    );
+
+    thread.update(cx, |thread, cx| {
+        thread
+            .report_local_execution_error(Arc::new(anyhow::anyhow!("fatal turn error")), cx)
+            .expect("report local execution error");
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+
+    thread.read_with(cx, |thread, _| {
+        assert_eq!(
+            thread.foreground_activity(),
+            acp_thread::ForegroundActivity::Idle
+        );
+        assert!(thread.had_error());
+        assert_eq!(
+            agent_thread_status(thread, false),
+            AgentThreadStatus::Error,
+            "an idle reported session with a local error must keep its error UI"
+        );
+    });
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| thread_row_status(sidebar, &session_id)),
+        AgentThreadStatus::Error
+    );
+}
+
+#[gpui::test]
+async fn test_collapsed_project_counts_imported_session_activity(cx: &mut TestAppContext) {
+    let project = init_test_project("/project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    cx.update(|_, cx| agent_ui::session_activity_store::init(cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    let running = acp::SessionId::new(Arc::from("imported-running"));
+    let waiting = acp::SessionId::new(Arc::from("imported-waiting"));
+    for (session_id, title) in [
+        (running.clone(), "Running Import"),
+        (waiting.clone(), "Waiting Import"),
+    ] {
+        save_thread_metadata(
+            session_id,
+            Some(title.into()),
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+            None,
+            None,
+            &project,
+            cx,
+        );
+    }
+    let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
+    cx.update(|_, cx| {
+        let store = SessionActivityStore::try_global(cx).expect("activity store");
+        store.update(cx, |store, cx| {
+            store.set_live_snapshot(
+                &source,
+                running.clone(),
+                Some(SessionStateSnapshot {
+                    state: ReportedSessionState::Running,
+                    epoch: "conductor".into(),
+                    revision: 1,
+                    background: None,
+                    background_known: None,
+                    background_malformed: false,
+                    background_known_malformed: false,
+                }),
+                cx,
+            );
+            store.set_live_snapshot(
+                &source,
+                waiting.clone(),
+                Some(SessionStateSnapshot {
+                    state: ReportedSessionState::RequiresAction,
+                    epoch: "conductor".into(),
+                    revision: 1,
+                    background: None,
+                    background_known: None,
+                    background_malformed: false,
+                    background_known_malformed: false,
+                }),
+                cx,
+            );
+        });
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    cx.run_until_parked();
+
+    let key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.toggle_collapse(&key, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["> [project]"]
+    );
+
+    let (has_running, waiting_count) = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader {
+                    has_running_threads,
+                    waiting_thread_count,
+                    ..
+                } => Some((*has_running_threads, *waiting_thread_count)),
+                _ => None,
+            })
+            .expect("project header")
+    });
+    assert!(has_running, "collapsed group must show imported running");
+    assert_eq!(
+        waiting_count, 1,
+        "collapsed group must count imported requires_action"
+    );
+}
+
+#[derive(Default)]
+struct SessionGroupTestList {
+    groups: std::cell::RefCell<Vec<acp_thread::SessionGroup>>,
+}
+
+impl acp_thread::AgentSessionList for SessionGroupTestList {
+    fn list_sessions(
+        &self,
+        _: acp_thread::AgentSessionListRequest,
+        _: &mut App,
+    ) -> Task<anyhow::Result<acp_thread::AgentSessionListResponse>> {
+        Task::ready(Ok(acp_thread::AgentSessionListResponse::new(Vec::new())))
+    }
+    fn supports_session_attributes(&self) -> bool {
+        true
+    }
+    fn supports_groups(&self) -> bool {
+        true
+    }
+    fn service_id(&self) -> Option<&str> {
+        Some("test-service")
+    }
+    fn list_groups(
+        &self,
+        _: &str,
+        _: &mut App,
+    ) -> Task<anyhow::Result<Vec<acp_thread::SessionGroup>>> {
+        Task::ready(Ok(self.groups.borrow().clone()))
+    }
+    fn set_group(
+        &self,
+        _: &str,
+        group: acp_thread::SessionGroup,
+        _: &mut App,
+    ) -> Task<anyhow::Result<acp_thread::SessionGroup>> {
+        self.groups.borrow_mut().push(group.clone());
+        Task::ready(Ok(group))
+    }
+    fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
+        self
+    }
+}
+
+#[gpui::test]
+async fn test_create_empty_group_and_layout_loading_draft(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    cx.update(|cx| {
+        agent_ui::thread_parent_store::ThreadParentStore::init_global(cx);
+        agent_ui::session_groups::init(cx);
+    });
+    let list = Rc::new(SessionGroupTestList::default());
+    let dyn_list: Rc<dyn acp_thread::AgentSessionList> = list.clone();
+    let source = SessionSource::local(agent::ZED_AGENT_ID.clone());
+    cx.update(|cx| {
+        SessionGroups::try_global(cx)
+            .expect("groups")
+            .update(cx, |store, cx| store.register(source, &dyn_list, cx));
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let project_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_session_group(project_key.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    let created = list
+        .groups
+        .borrow()
+        .first()
+        .cloned()
+        .expect("group request");
+    assert_eq!(created.name, "Unnamed Group");
+    let key = sidebar.read_with(cx, |sidebar, _| {
+        let (key, _) = sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::SessionGroupHeader { key, name, .. }
+                    if key.group_id == created.group_id =>
+                {
+                    Some((key.clone(), name.clone()))
+                }
+                _ => None,
+            })
+            .expect("empty group is shown");
+        assert_eq!(sidebar.renaming_session_group.as_ref(), Some(&key));
+        key
+    });
+    save_minute_thread("draft-session", "Draft", 1, &project, cx);
+    cx.run_until_parked();
+    let draft = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::Thread(thread)
+                    if thread.metadata.session_id.as_ref()
+                        == Some(&acp::SessionId::new("draft-session")) =>
+                {
+                    Some(thread.clone())
+                }
+                _ => None,
+            })
+            .expect("draft fixture")
+    });
+    let mut draft = (*draft).clone();
+    draft.metadata.session_id = None;
+    let thread_id = draft.metadata.thread_id;
+    cx.update(|_, cx| {
+        let store = SessionGroups::try_global(cx).expect("groups");
+        store.update(cx, |store, _| {
+            store.set_pending_draft(
+                thread_id,
+                key.service_id.clone(),
+                serde_json::Map::from_iter([(
+                    "gorynych/group".into(),
+                    serde_json::json!({"projectKey":key.project_key, "groupId":key.group_id}),
+                )]),
+            )
+        });
+        let (_, memberships) = Sidebar::session_group_layout(
+            &project_key,
+            &session_project_key(&project_key),
+            &[Arc::new(draft)],
+            cx,
+        );
+        assert_eq!(memberships.get(&thread_id), Some(&key));
+    });
+}
+
+#[derive(Clone)]
+struct GroupDraftTestConnection {
+    inner: StubAgentConnection,
+    initial_attributes: Arc<std::sync::Mutex<Vec<acp_thread::SessionAttributes>>>,
+}
+
+impl acp_thread::AgentConnection for GroupDraftTestConnection {
+    fn agent_id(&self) -> AgentId {
+        AgentId::new("group-agent")
+    }
+    fn telemetry_id(&self) -> SharedString {
+        "group-agent".into()
+    }
+    fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
+        &[]
+    }
+    fn authenticate(&self, _: acp_v2::AuthMethodId, _: &mut App) -> Task<anyhow::Result<()>> {
+        Task::ready(Ok(()))
+    }
+    fn cancel(&self, _: &acp_v2::SessionId, _: &mut App) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn new_session(
+        self: Rc<Self>,
+        project: Entity<project::Project>,
+        work_dirs: PathList,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Entity<AcpThread>>> {
+        Rc::new(self.inner.clone()).new_session(project, work_dirs, cx)
+    }
+    fn new_session_with_attributes(
+        self: Rc<Self>,
+        project: Entity<project::Project>,
+        work_dirs: PathList,
+        attributes: acp_thread::SessionAttributes,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Entity<AcpThread>>> {
+        self.initial_attributes
+            .lock()
+            .expect("attributes lock")
+            .push(attributes);
+        Rc::new(self.inner.clone()).new_session(project, work_dirs, cx)
+    }
+    fn session_list(&self, _: &mut App) -> Option<Rc<dyn acp_thread::AgentSessionList>> {
+        Some(Rc::new(SessionGroupTestList::default()))
+    }
+    fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
+        self
+    }
+}
+
+#[gpui::test]
+async fn test_group_plus_creates_root_with_initial_attributes_and_shows_empty_draft(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    cx.update(|cx| {
+        agent_ui::thread_parent_store::ThreadParentStore::init_global(cx);
+        agent_ui::session_groups::init(cx);
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let initial_attributes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let connection = GroupDraftTestConnection {
+        inner: StubAgentConnection::new().with_agent_id(AgentId::new("group-agent")),
+        initial_attributes: initial_attributes.clone(),
+    };
+    open_thread_with_custom_connection(&panel, connection, cx);
+    let list: Rc<dyn acp_thread::AgentSessionList> = Rc::new(SessionGroupTestList::default());
+    let project_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let key = SessionGroupKey {
+        service_id: "test-service".into(),
+        project_key: session_project_key(&project_key),
+        group_id: "target".into(),
+    };
+    cx.update(|_, cx| {
+        SessionGroups::try_global(cx)
+            .expect("groups")
+            .update(cx, |store, cx| {
+                store.register(SessionSource::local(AgentId::new("group-agent")), &list, cx);
+                store.apply_group(
+                    &key.service_id,
+                    &key.project_key,
+                    acp_thread::SessionGroup {
+                        group_id: key.group_id.clone(),
+                        name: "Target".into(),
+                    },
+                    cx,
+                );
+            });
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_thread_in_session_group(project_key.clone(), key.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    let calls = initial_attributes.lock().expect("attributes lock");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].get("gorynych/group"),
+        Some(&serde_json::json!({"projectKey":key.project_key,"groupId":key.group_id}))
+    );
+    drop(calls);
+    let thread_id = panel.read_with(cx, |panel, cx| {
+        panel.active_thread_id(cx).expect("active draft")
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
+    sidebar.read_with(cx, |sidebar, _| {
+        let group_index = sidebar.contents.entries.iter().position(|entry| matches!(entry, ListEntry::SessionGroupHeader { key: current, .. } if current == &key)).expect("group header");
+        let draft_index = sidebar.contents.entries.iter().position(|entry| matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id)).expect("empty draft row");
+        assert_eq!(draft_index, group_index + 1);
+    });
 }
 
 #[derive(Debug, PartialEq)]
