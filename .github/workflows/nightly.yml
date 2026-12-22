@@ -10,17 +10,59 @@ on:
   push:
     branches: [gorynych]
   workflow_dispatch:
+  schedule:
+    - cron: "37 */4 * * *"
 
 permissions:
   contents: write
 
 concurrency:
   group: nightly
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  build:
+  compose:
     if: github.repository == 'Phoenix-/zed' && github.ref == 'refs/heads/gorynych'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.compose.outputs.commit }}
+      build: ${{ steps.publish.outputs.build }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - id: compose
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/zed-industries/zed/releases/latest --jq .tag_name)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python3 .github/gorynych/compose.py "$tag" --fetch
+      - id: publish
+        env:
+          TARGET: ${{ steps.compose.outputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $TARGET =~ ^[0-9a-f]{40}$ ]]
+          if [[ $(git ls-remote origin refs/heads/gorynych | cut -f1) != "$GITHUB_SHA" ]]; then
+            echo "A newer push superseded this run."
+            exit 0
+          fi
+          if [[ $TARGET != "$GITHUB_SHA" ]]; then
+            git push origin "$TARGET:refs/heads/gorynych"
+          fi
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            nightly=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/nightly" --jq .object.sha)
+            if [[ $nightly == "$TARGET" ]]; then
+              echo "Nightly already published for $TARGET."
+              exit 0
+            fi
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: compose
+    if: needs.compose.outputs.build == 'true'
     runs-on: [self-hosted, windows, zed-gorynych]
     timeout-minutes: 240
     env:
@@ -41,6 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
+          ref: ${{ needs.compose.outputs.commit }}
           persist-credentials: false
 
       - name: Set up the toolchain
@@ -126,11 +169,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           $repo = $env:GITHUB_REPOSITORY
-          $sha = $env:GITHUB_SHA
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $lock = Get-Content -Raw .github/gorynych/lock.json | ConvertFrom-Json
           $version = (Select-String -Path crates\zed\Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $notes = Join-Path $env:RUNNER_TEMP 'nightly-notes.md'
           $lines = @(
-            "Zed $version with the Gorynych patches, dev channel, built from $sha.",
+            "Zed $version-gorynych.$($lock.revision), dev channel, built from $sha.",
+            "Upstream: $($lock.upstream). [Patch series]($env:GITHUB_SERVER_URL/$repo/blob/$sha/.github/gorynych/patches.json).",
             "",
             "Install the setup executable for automatic updates. Portable ZIP builds require manual updates. Close portable Zed and install once to migrate; the Dev profile is shared.",
             "",

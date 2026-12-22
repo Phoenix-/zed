@@ -1,0 +1,38 @@
+[
+  {
+    "name": "session-integration",
+    "commit": "4a3b2836d5f7815f4ab9d843ddd253c38719a85a"
+  },
+  {
+    "name": "compact-sidebar",
+    "commit": "d2f21d40f8c815dfaa1e1a98fe6358352aee0ea8"
+  },
+  {
+    "name": "tool-cards",
+    "commit": "3124b008d49cf5ec6dee2da4ce1df245c1140059"
+  },
+  {
+    "name": "acp-beta",
+    "commit": "2f15e642fee64ca1f7f762cd0a9daa768b5e8b3f"
+  },
+  {
+    "name": "project-identity",
+    "commit": "2dc80e66a57007c3a9fd37b60acae7218c63cd02"
+  },
+  {
+    "name": "session-groups",
+    "commit": "e00d7b2394b2e82b243f7f02e9fa443d2c789b86"
+  },
+  {
+    "name": "windows-scan",
+    "commit": "ea5c354d61032a0e085ac0ac61a5ad2f4308139f"
+  },
+  {
+    "name": "worktree-diagnostics",
+    "commit": "093b6ec539da418ed8f5fe1e08cbe3b95230f51c"
+  },
+  {
+    "name": "participants",
+    "commit": "f653b9c2a3d42e6786924c8177792f6188c9b67e"
+  }
+]

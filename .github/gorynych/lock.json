@@ -1,0 +1,17 @@
+{
+  "tag": "v1.33.0",
+  "upstream": "3b41dc26161f439597e42a189131869c46775d8c",
+  "revision": 1,
+  "source": "c9c14fc5ac56caa32f721e331e13feebd70f70c4",
+  "patches": [
+    "4a3b2836d5f7815f4ab9d843ddd253c38719a85a",
+    "d2f21d40f8c815dfaa1e1a98fe6358352aee0ea8",
+    "3124b008d49cf5ec6dee2da4ce1df245c1140059",
+    "2f15e642fee64ca1f7f762cd0a9daa768b5e8b3f",
+    "2dc80e66a57007c3a9fd37b60acae7218c63cd02",
+    "e00d7b2394b2e82b243f7f02e9fa443d2c789b86",
+    "ea5c354d61032a0e085ac0ac61a5ad2f4308139f",
+    "093b6ec539da418ed8f5fe1e08cbe3b95230f51c",
+    "f653b9c2a3d42e6786924c8177792f6188c9b67e"
+  ]
+}
