@@ -3684,7 +3684,7 @@ impl Sidebar {
             }
             ListEntry::Thread(thread) => {
                 let row = self.render_thread(ix, thread, is_active, is_selected, cx);
-                let row = self.render_open_elsewhere_tooltip(ix, &thread.metadata, row, cx);
+                let row = self.render_thread_tooltip(&thread.metadata, is_active, row, cx);
                 self.render_thread_tree_row(thread.metadata.thread_id, row)
             }
             ListEntry::SessionGroupHeader {
@@ -8090,6 +8090,13 @@ impl Sidebar {
             .into_any_element()
     }
 
+    fn compact_session_item(is_active: bool, cx: &App) -> bool {
+        !is_active
+            && AgentSettings::get_global(cx)
+                .threads_sidebar
+                .compact_session_items
+    }
+
     fn render_thread(
         &self,
         ix: usize,
@@ -8234,13 +8241,7 @@ impl Sidebar {
             .when(thread.diff_stats.lines_removed > 0, |this| {
                 this.removed(thread.diff_stats.lines_removed as usize)
             })
-            .compact(
-                AgentSettings::get_global(cx)
-                    .threads_sidebar
-                    .compact_session_items
-                    && !is_active
-                    && origin_label.is_none(),
-            )
+            .compact(Self::compact_session_item(is_active, cx))
             .selected(is_selected)
             .focused(is_focused)
             .hovered(is_hovered)
@@ -8578,12 +8579,7 @@ impl Sidebar {
             .timestamp(timestamp)
             .notified(terminal.has_notification)
             .highlight_positions(highlight_positions)
-            .compact(
-                AgentSettings::get_global(cx)
-                    .threads_sidebar
-                    .compact_session_items
-                    && !is_active,
-            )
+            .compact(Self::compact_session_item(is_active, cx))
             .selected(is_active)
             .focused(is_focused)
             .hovered(is_hovered)

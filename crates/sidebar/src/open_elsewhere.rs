@@ -55,31 +55,67 @@ impl Sidebar {
         }
     }
 
-    /// Explains a thread open in another app when the pointer rests on its row.
-    pub(crate) fn render_open_elsewhere_tooltip(
+    pub(crate) fn render_thread_tooltip(
         &self,
-        ix: usize,
         metadata: &ThreadMetadata,
+        is_active: bool,
         row: AnyElement,
         cx: &App,
     ) -> AnyElement {
-        let Some(holder) = holder(metadata, cx) else {
+        let origin = self
+            .contents
+            .display_origin_labels
+            .get(&metadata.thread_id)
+            .filter(|_| Self::compact_session_item(is_active, cx));
+        let Some(text) = thread_tooltip(origin, holder(metadata, cx).as_ref()) else {
             return row;
         };
         div()
-            .id(("thread-open-elsewhere", ix))
-            .w_full()
-            .tooltip(Tooltip::text(format!(
-                "This session is open in {holder}; close it there to continue it here."
+            .id(SharedString::from(format!(
+                "thread-tooltip-{}",
+                metadata.thread_id.to_key_string()
             )))
+            .w_full()
+            .tooltip(Tooltip::text(text))
             .child(row)
             .into_any_element()
     }
 }
 
+fn thread_tooltip(
+    origin: Option<&SharedString>,
+    holder: Option<&SharedString>,
+) -> Option<SharedString> {
+    let Some(holder) = holder else {
+        return origin.cloned();
+    };
+    let message = format!("This session is open in {holder}; close it there to continue it here.");
+    Some(match origin {
+        Some(origin) => format!("{origin}\n{message}").into(),
+        None => message.into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_thread_tooltip() {
+        let project = SharedString::from("project-a");
+        let desktop = SharedString::from("Codex Desktop");
+        let message = "This session is open in Codex Desktop; close it there to continue it here.";
+        assert_eq!(thread_tooltip(None, None), None);
+        assert_eq!(thread_tooltip(Some(&project), None), Some(project.clone()));
+        assert_eq!(
+            thread_tooltip(None, Some(&desktop)).as_deref(),
+            Some(message)
+        );
+        assert_eq!(
+            thread_tooltip(Some(&project), Some(&desktop)),
+            Some(format!("project-a\n{message}").into())
+        );
+    }
 
     #[test]
     fn test_caption() {
