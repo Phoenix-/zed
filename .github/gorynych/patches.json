@@ -34,5 +34,9 @@
   {
     "name": "participants",
     "commit": "f653b9c2a3d42e6786924c8177792f6188c9b67e"
+  },
+  {
+    "name": "compact-group-sessions",
+    "commit": "aeebc7caa19c8b24d05785313eef73e651f608ff"
   }
 ]
