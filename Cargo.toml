@@ -258,6 +258,7 @@ members = [
     "tooling/perf",
     "tooling/xtask",
 ]
+exclude = ["vendor/vte"]
 default-members = ["crates/zed"]
 
 [workspace.package]
@@ -881,6 +882,8 @@ features = [
 ]
 
 [patch.crates-io]
+# Avoid a 2 MiB sync buffer per display-only terminal in agent history.
+vte = { path = "vendor/vte" }
 # Unify `tree_sitter_language::LanguageFn` between crates.io grammar crates and
 # the git tree-sitter above; two instances of the crate would make grammar
 # constants type-incompatible with `tree_sitter::Language`.
