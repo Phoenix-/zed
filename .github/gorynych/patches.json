@@ -38,5 +38,9 @@
   {
     "name": "compact-group-sessions",
     "commit": "aeebc7caa19c8b24d05785313eef73e651f608ff"
+  },
+  {
+    "name": "acp-terminal-memory",
+    "commit": "f16664ae5ff2a41f2e2c89f68ff976b7d30ae968"
   }
 ]
